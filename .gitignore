@@ -9,5 +9,4 @@ coverage
 
 .vercel
 .env*
-api/index.js
 public
