@@ -1,5 +1,5 @@
 /**
- * ডেমো ডেটা: ডেমো শিক্ষক + নমুনা প্রশ্ন + ২টি প্রকাশিত পাবলিক পরীক্ষা (দ্রুত টেস্টের জন্য)।
+ * ডেমো ডেটা: ডেমো শিক্ষক + নমুনা প্রশ্ন + (ডেমো পরীক্ষা তৈরি হয় না)।
  * আইডেমপোটেন্ট — আবার চালালে ডুপ্লিকেট হয় না।
  * ব্যবহার: npm run seed-demo
  */
@@ -7,12 +7,9 @@ import { ObjectId } from 'mongodb';
 import { auth } from '../src/auth/auth.js';
 import { closeClient } from '../src/db/client.js';
 import {
-  exams,
   questions,
   users,
   type Difficulty,
-  type ExamDoc,
-  type ExamItem,
   type OptKey,
   type QuestionDoc,
 } from '../src/db/collections.js';
@@ -102,57 +99,10 @@ async function ensureQuestions(teacherId: string) {
   return out;
 }
 
-async function ensureExam(teacherId: string, title: string, subjectSlug: string, durationMin: number, qs: QuestionDoc[]) {
-  if (await exams().findOne({ createdBy: teacherId, title })) return false;
-  const now = new Date();
-  const items: ExamItem[] = qs.map((q, i) => ({
-    questionId: q._id,
-    order: i + 1,
-    text: q.text,
-    options: q.options,
-    correctKey: q.correctKey,
-    explanation: q.explanation,
-    chapterId: q.chapterId,
-    difficulty: q.difficulty,
-  }));
-  const doc: ExamDoc = {
-    _id: new ObjectId(),
-    title,
-    subjectSlug,
-    instructions: 'সব প্রশ্নের উত্তর দিন। প্রতিটি ভুল উত্তরে ০.২৫ নম্বর কাটা যাবে।',
-    createdBy: teacherId,
-    status: 'published',
-    startAt: new Date(now.getTime() - 60 * 60_000),
-    endAt: new Date(now.getTime() + 30 * 24 * 3600_000),
-    durationMin,
-    marksPerQuestion: 1,
-    negativeMarking: 0.25,
-    shuffleQuestions: true,
-    shuffleOptions: true,
-    maxAttempts: 3,
-    resultVisibility: 'instant',
-    showExplanations: true,
-    resultsReleased: false,
-    access: { type: 'public' },
-    questionIds: qs.map((q) => q._id),
-    items,
-    questionCount: items.length,
-    totalMarks: items.length,
-    publishedAt: now,
-    archivedAt: null,
-    createdAt: now,
-    updatedAt: now,
-  };
-  await exams().insertOne(doc);
-  return true;
-}
-
 await syncIndexes();
 await seedSubjects();
 const teacherId = await ensureTeacher();
 const qs = await ensureQuestions(teacherId);
-const a = await ensureExam(teacherId, 'ডেমো: পদার্থবিজ্ঞান ১ম পত্র — মডেল টেস্ট', PHYSICS, 15, qs.filter((q) => q.subjectSlug === PHYSICS));
-const b = await ensureExam(teacherId, 'ডেমো: ICT — সংখ্যা পদ্ধতি ও ওয়েব', ICT, 10, qs.filter((q) => q.subjectSlug === ICT));
 console.log(`✔ ডেমো শিক্ষক: ${TEACHER_EMAIL}`);
-console.log(`✔ প্রশ্ন: ${qs.length}টি, নতুন পরীক্ষা: ${[a, b].filter(Boolean).length}টি`);
+console.log(`✔ প্রশ্ন: ${qs.length}টি`);
 await closeClient();
