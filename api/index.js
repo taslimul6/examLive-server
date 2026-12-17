@@ -187,7 +187,7 @@ var auth = betterAuth({
 });
 
 // src/routes.ts
-import { Router as Router12 } from "express";
+import { Router as Router13 } from "express";
 
 // src/middleware/rate-limit.ts
 import { rateLimit } from "express-rate-limit";
@@ -1118,16 +1118,8 @@ historyRouter.get("/stats", ...studentOnly, async (req, res) => {
 // src/modules/analytics/analytics.routes.ts
 import { Router as Router3 } from "express";
 import { z as z6 } from "zod";
-var analyticsRouter = Router3();
-analyticsRouter.use(requireAuth, requireRole("student"));
-analyticsRouter.use(async (req, _res, next) => {
-  try {
-    await ensureStudentAnalytics(req.user.id);
-    next();
-  } catch (e) {
-    next(e);
-  }
-});
+
+// src/modules/analytics/analytics.views.ts
 var r2 = (n) => Math.round(n * 100) / 100;
 function view(s) {
   const d = derive(s);
@@ -1178,6 +1170,18 @@ function group(list, key) {
   }
   return m;
 }
+
+// src/modules/analytics/analytics.routes.ts
+var analyticsRouter = Router3();
+analyticsRouter.use(requireAuth, requireRole("student"));
+analyticsRouter.use(async (req, _res, next) => {
+  try {
+    await ensureStudentAnalytics(req.user.id);
+    next();
+  } catch (e) {
+    next(e);
+  }
+});
 var myCells = (studentId) => studentStats().find({ studentId }).toArray();
 async function visibleAttempts(studentId) {
   const list = await attempts().find(
@@ -1694,8 +1698,8 @@ questionsRouter.get("/", async (req, res) => {
   );
 });
 questionsRouter.get("/stats", async (req, res) => {
-  const scope = req.query.scope === "public" ? "public" : "mine";
-  const match = scope === "mine" ? { archivedAt: null, createdBy: req.user.id } : { archivedAt: null, visibility: "public", reviewStatus: "approved" };
+  const scope2 = req.query.scope === "public" ? "public" : "mine";
+  const match = scope2 === "mine" ? { archivedAt: null, createdBy: req.user.id } : { archivedAt: null, visibility: "public", reviewStatus: "approved" };
   const [r] = await questions().aggregate([
     { $match: match },
     {
@@ -2775,28 +2779,244 @@ attemptsRouter.get("/:id/result", async (req, res) => {
   });
 });
 
+// src/modules/teacher-students/teacher-students.routes.ts
+import { Router as Router11 } from "express";
+import { ObjectId as ObjectId8 } from "mongodb";
+import { z as z15 } from "zod";
+var teacherStudentsRouter = Router11();
+teacherStudentsRouter.use(requireAuth, requireRole("teacher"));
+var FINAL2 = ["submitted", "auto_submitted"];
+var escapeRegex3 = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+async function scope(teacherId) {
+  const [myBatches, myExams] = await Promise.all([
+    batches().find({ teacherId, archivedAt: null }).toArray(),
+    exams().find({ createdBy: teacherId, status: { $in: ["published", "closed"] } }, { projection: { items: 0 } }).toArray()
+  ]);
+  const members = myBatches.length ? await batchMembers().find({ batchId: { $in: myBatches.map((b) => b._id) }, status: "active" }).toArray() : [];
+  return { myBatches, myExams, members, examIds: myExams.map((e) => e._id) };
+}
+async function assertMine(sc, studentId) {
+  if (sc.members.some((m) => m.studentId === studentId)) return;
+  if (sc.examIds.length && await attempts().findOne({ studentId, examId: { $in: sc.examIds } }, { projection: { _id: 1 } })) return;
+  throw AppError.notFound("\u09B8\u09CD\u099F\u09C1\u09A1\u09C7\u09A8\u09CD\u099F \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
+}
+var listQuery4 = z15.object({
+  q: z15.string().trim().max(80).optional(),
+  batchId: z15.string().regex(/^[a-f0-9]{24}$/).optional(),
+  sort: z15.enum(["name", "avg", "recent", "exams"]).default("recent"),
+  page: z15.coerce.number().int().min(1).default(1),
+  limit: z15.coerce.number().int().min(1).max(100).default(20)
+});
+teacherStudentsRouter.get("/", async (req, res) => {
+  const q2 = parse(listQuery4, req.query);
+  const sc = await scope(req.user.id);
+  if (q2.batchId && !sc.myBatches.some((b) => b._id.toString() === q2.batchId)) throw AppError.notFound("\u09AC\u09CD\u09AF\u09BE\u099A \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
+  const batchOf = /* @__PURE__ */ new Map();
+  const batchName = new Map(sc.myBatches.map((b) => [b._id.toString(), b.name]));
+  const inBatch = /* @__PURE__ */ new Set();
+  for (const m of sc.members) {
+    const arr = batchOf.get(m.studentId) ?? [];
+    arr.push(batchName.get(m.batchId.toString()) ?? "");
+    batchOf.set(m.studentId, arr);
+    if (!q2.batchId || m.batchId.toString() === q2.batchId) inBatch.add(m.studentId);
+  }
+  const agg = sc.examIds.length ? await attempts().aggregate([
+    { $match: { examId: { $in: sc.examIds }, status: { $in: [...FINAL2] } } },
+    { $group: { _id: "$studentId", exams: { $addToSet: "$examId" }, attempts: { $sum: 1 }, avg: { $avg: "$result.percentage" }, last: { $max: "$submittedAt" } } }
+  ]).toArray() : [];
+  const stat = new Map(agg.map((a) => [a._id, a]));
+  const ids = new Set(inBatch);
+  if (!q2.batchId) for (const a of agg) ids.add(a._id);
+  const filter = { _id: { $in: [...ids].filter((i) => ObjectId8.isValid(i)).map((i) => new ObjectId8(i)) } };
+  if (q2.q) {
+    const rx = new RegExp(escapeRegex3(q2.q), "i");
+    filter.$or = [{ name: rx }, { email: rx }, { institution: rx }];
+  }
+  const us = await users().find(filter).toArray();
+  const rows = us.map((u) => {
+    const id = u._id.toString();
+    const s = stat.get(id);
+    return {
+      id,
+      name: u.name,
+      email: u.email,
+      institution: u.institution ?? null,
+      classLevel: u.classLevel ?? null,
+      group: u.group ?? null,
+      status: u.status ?? "active",
+      batches: [...new Set(batchOf.get(id) ?? [])],
+      examsTaken: s?.exams.length ?? 0,
+      attempts: s?.attempts ?? 0,
+      averagePercentage: s ? r2(s.avg) : null,
+      lastActiveAt: s?.last ?? null
+    };
+  });
+  const cmp = {
+    name: (a, b) => a.name.localeCompare(b.name, "bn"),
+    avg: (a, b) => (b.averagePercentage ?? -1) - (a.averagePercentage ?? -1),
+    exams: (a, b) => b.examsTaken - a.examsTaken,
+    recent: (a, b) => (b.lastActiveAt?.getTime() ?? 0) - (a.lastActiveAt?.getTime() ?? 0)
+  }[q2.sort];
+  rows.sort(cmp);
+  const total = rows.length;
+  ok(res, rows.slice((q2.page - 1) * q2.limit, q2.page * q2.limit), { page: q2.page, limit: q2.limit, total });
+});
+teacherStudentsRouter.get("/:id", async (req, res) => {
+  const sid = String(req.params.id);
+  if (!ObjectId8.isValid(sid)) throw AppError.notFound("\u09B8\u09CD\u099F\u09C1\u09A1\u09C7\u09A8\u09CD\u099F \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
+  const sc = await scope(req.user.id);
+  await assertMine(sc, sid);
+  const user = await users().findOne({ _id: new ObjectId8(sid) });
+  if (!user) throw AppError.notFound("\u09B8\u09CD\u099F\u09C1\u09A1\u09C7\u09A8\u09CD\u099F \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
+  await ensureStudentAnalytics(sid).catch(() => 0);
+  const examById = new Map(sc.myExams.map((e) => [e._id.toString(), e]));
+  const mine = sc.examIds.length ? await attempts().find({ studentId: sid, examId: { $in: sc.examIds }, status: { $in: [...FINAL2, "in_progress"] } }, { projection: { answers: 0, questionOrder: 0 } }).sort({ startedAt: -1 }).toArray() : [];
+  const classAvg = mine.length ? await attempts().aggregate([
+    { $match: { examId: { $in: [...new Set(mine.map((a) => a.examId.toString()))].map((i) => new ObjectId8(i)) }, status: { $in: [...FINAL2] } } },
+    { $group: { _id: "$examId", avg: { $avg: "$result.percentage" }, n: { $sum: 1 } } }
+  ]).toArray() : [];
+  const avgByExam = new Map(classAvg.map((c) => [c._id.toString(), c]));
+  const records = mine.map((a) => {
+    const e = examById.get(a.examId.toString());
+    const ca = avgByExam.get(a.examId.toString());
+    return {
+      attemptId: a._id.toString(),
+      examId: a.examId.toString(),
+      examTitle: e?.title ?? "\u2014",
+      subjectSlug: e?.subjectSlug ?? "",
+      attemptNo: a.attemptNo,
+      status: a.status,
+      startedAt: a.startedAt,
+      submittedAt: a.submittedAt ?? null,
+      durationSec: a.submittedAt ? Math.max(0, Math.round((a.submittedAt.getTime() - a.startedAt.getTime()) / 1e3)) : null,
+      allowedSec: e ? e.durationMin * 60 : null,
+      result: a.result ?? null,
+      classAverage: ca ? r2(ca.avg) : null,
+      participants: ca?.n ?? null,
+      tabSwitches: a.flags.filter((f) => f.type === "tab_hidden").length,
+      copyAttempts: a.flags.filter((f) => f.type === "copy_attempt").length
+    };
+  });
+  const facts = sc.examIds.length ? await responses().find({ studentId: sid, examId: { $in: sc.examIds } }).sort({ submittedAt: 1 }).limit(2e4).toArray() : [];
+  const cells = /* @__PURE__ */ new Map();
+  const byCell = group(facts, (f) => `${f.subjectSlug}\0${f.chapterId}\0${f.topic ?? ""}`);
+  for (const list of byCell.values()) {
+    let core = emptyStat();
+    for (const att of group(list, (f) => f.attemptId.toString()).values()) core = foldAttempt(core, att, att[0].submittedAt);
+    const f0 = list[0];
+    cells.set(`${f0.subjectSlug}/${f0.chapterId}/${f0.topic ?? ""}`, { ...core, subjectSlug: f0.subjectSlug, chapterId: f0.chapterId, topic: f0.topic });
+  }
+  const nm = await names();
+  const all = [...cells.values()];
+  const subjectsOut = [...group(all, (c) => c.subjectSlug).entries()].map(([slug, list]) => ({
+    subjectSlug: slug,
+    nameBn: nm.subject.get(slug) ?? slug,
+    ...view(mergeStats(list)),
+    chapters: [...group(list, (c) => c.chapterId).entries()].map(([chapterId, cl]) => ({
+      chapterId,
+      nameBn: nm.chapter.get(`${slug}/${chapterId}`) ?? chapterId,
+      ...view(mergeStats(cl)),
+      topics: cl.filter((c) => c.topic).map((c) => ({ topic: c.topic, ...view(c) })).sort((a, b) => b.priority - a.priority)
+    })).sort((a, b) => a.chapterId.localeCompare(b.chapterId))
+  })).sort((a, b) => b.priority - a.priority);
+  const weakChapters = subjectsOut.flatMap((s) => s.chapters.map((c) => ({ subjectName: s.nameBn, chapterName: c.nameBn, ...c, topics: void 0 }))).filter((c) => c.level === "weak" || c.level === "developing").sort((a, b) => b.priority - a.priority).slice(0, 6);
+  const done = records.filter((r) => r.result);
+  const pcts = done.map((r) => r.result.percentage);
+  ok(res, {
+    student: {
+      id: sid,
+      name: user.name,
+      email: user.email,
+      phone: user.phone ?? null,
+      institution: user.institution ?? null,
+      classLevel: user.classLevel ?? null,
+      group: user.group ?? null,
+      status: user.status ?? "active",
+      joinedAt: user.createdAt,
+      batches: sc.members.filter((m) => m.studentId === sid).map((m) => ({ id: m.batchId.toString(), name: sc.myBatches.find((b) => b._id.equals(m.batchId))?.name ?? "", joinedAt: m.joinedAt }))
+    },
+    summary: {
+      examsTaken: new Set(done.map((r) => r.examId)).size,
+      attempts: done.length,
+      inProgress: records.filter((r) => r.status === "in_progress").length,
+      averagePercentage: pcts.length ? r2(pcts.reduce((s, x) => s + x, 0) / pcts.length) : null,
+      bestPercentage: pcts.length ? Math.max(...pcts) : null,
+      lastPercentage: done[0]?.result?.percentage ?? null,
+      overall: view(mergeStats(all))
+    },
+    trend: [...done].reverse().slice(-20).map((r) => ({ attemptId: r.attemptId, title: r.examTitle, at: r.submittedAt, percentage: r.result.percentage, classAverage: r.classAverage })),
+    subjects: subjectsOut,
+    weakChapters,
+    records
+  });
+});
+teacherStudentsRouter.get("/:id/attempts/:attemptId", async (req, res) => {
+  const sid = String(req.params.id);
+  const aid = String(req.params.attemptId);
+  if (!ObjectId8.isValid(sid) || !ObjectId8.isValid(aid)) throw AppError.notFound();
+  const sc = await scope(req.user.id);
+  const a = await attempts().findOne({ _id: new ObjectId8(aid), studentId: sid });
+  const exam = a ? sc.myExams.find((e) => e._id.equals(a.examId)) : void 0;
+  if (!a || !exam) throw AppError.notFound("Attempt \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
+  const full = await exams().findOne({ _id: exam._id });
+  const items = new Map((full?.items ?? []).map((i) => [i.questionId.toString(), i]));
+  const subject = await subjects().findOne({ slug: exam.subjectSlug });
+  const chName = new Map((subject?.chapters ?? []).map((c) => [c.id, c.nameBn]));
+  ok(res, {
+    exam: { id: exam._id.toString(), title: exam.title },
+    status: a.status,
+    startedAt: a.startedAt,
+    submittedAt: a.submittedAt ?? null,
+    result: a.result ?? null,
+    flags: {
+      tabHidden: a.flags.filter((f) => f.type === "tab_hidden").length,
+      copyAttempts: a.flags.filter((f) => f.type === "copy_attempt").length,
+      reconnects: a.flags.filter((f) => f.type === "reconnect").length
+    },
+    review: a.questionOrder.map((o, idx) => {
+      const it = items.get(o.questionId.toString());
+      const opts = new Map((it?.options ?? []).map((x) => [x.key, x.text]));
+      const ans = a.answers[o.questionId.toString()];
+      return {
+        questionId: o.questionId.toString(),
+        order: idx + 1,
+        text: it?.text ?? "",
+        options: o.optionOrder.map((k) => ({ key: k, text: opts.get(k) ?? "" })),
+        yourKey: ans?.key ?? null,
+        correctKey: it?.correctKey ?? null,
+        explanation: it?.explanation ?? null,
+        difficulty: it?.difficulty ?? "medium",
+        chapterName: chName.get(it?.chapterId ?? "") ?? it?.chapterId ?? "",
+        topic: it?.topic ?? null,
+        timeMs: typeof ans?.timeMs === "number" ? ans.timeMs : null,
+        changes: typeof ans?.changes === "number" ? ans.changes : null
+      };
+    })
+  });
+});
+
 // src/modules/ai/ai.routes.ts
 import Anthropic from "@anthropic-ai/sdk";
-import { Router as Router11 } from "express";
-import { z as z15 } from "zod";
-var aiRouter = Router11();
+import { Router as Router12 } from "express";
+import { z as z16 } from "zod";
+var aiRouter = Router12();
 aiRouter.use(requireAuth, requireRole("teacher"));
 var KEYS2 = ["A", "B", "C", "D"];
-var paramsSchema = z15.object({
-  subjectSlug: z15.string().trim().regex(/^[a-z0-9-]{2,40}$/),
-  chapterId: z15.string().trim().regex(/^ch-\d{2,3}$/),
-  topic: z15.string().trim().max(120).optional(),
-  difficulty: z15.enum(["easy", "medium", "hard"]).default("medium"),
-  count: z15.number().int().min(1).max(10).default(5),
-  notes: z15.string().trim().max(300).optional()
+var paramsSchema = z16.object({
+  subjectSlug: z16.string().trim().regex(/^[a-z0-9-]{2,40}$/),
+  chapterId: z16.string().trim().regex(/^ch-\d{2,3}$/),
+  topic: z16.string().trim().max(120).optional(),
+  difficulty: z16.enum(["easy", "medium", "hard"]).default("medium"),
+  count: z16.number().int().min(1).max(10).default(5),
+  notes: z16.string().trim().max(300).optional()
 }).strict();
-var outputSchema = z15.object({
-  questions: z15.array(
-    z15.object({
-      text: z15.string().min(10).max(1500),
-      options: z15.array(z15.string().min(1).max(300)).length(4),
-      correctIndex: z15.number().int().min(0).max(3),
-      explanation: z15.string().min(5).max(1200)
+var outputSchema = z16.object({
+  questions: z16.array(
+    z16.object({
+      text: z16.string().min(10).max(1500),
+      options: z16.array(z16.string().min(1).max(300)).length(4),
+      correctIndex: z16.number().int().min(0).max(3),
+      explanation: z16.string().min(5).max(1200)
     })
   ).min(1)
 });
@@ -2953,7 +3173,7 @@ ${p.notes}
 });
 
 // src/routes.ts
-var v1Router = Router12();
+var v1Router = Router13();
 v1Router.use(generalLimiter);
 v1Router.use("/me/batches", studentBatchesRouter);
 v1Router.use("/me/analytics", analyticsRouter);
@@ -2963,6 +3183,7 @@ v1Router.use("/teacher-applications", teacherApplicationsRouter);
 v1Router.use("/subjects", subjectsRouter);
 v1Router.use("/questions", questionsRouter);
 v1Router.use("/batches", batchesRouter);
+v1Router.use("/teacher/students", teacherStudentsRouter);
 v1Router.use("/exams", examsRouter);
 v1Router.use("/student/exams", studentExamsRouter);
 v1Router.use("/attempts", attemptsRouter);
@@ -3004,8 +3225,8 @@ var errorHandler = (err, req, res, _next) => {
 };
 
 // src/modules/health/health.routes.ts
-import { Router as Router13 } from "express";
-var healthRouter = Router13();
+import { Router as Router14 } from "express";
+var healthRouter = Router14();
 healthRouter.get("/health", (_req, res) => {
   res.json({ status: "ok", time: (/* @__PURE__ */ new Date()).toISOString() });
 });
@@ -3021,8 +3242,8 @@ healthRouter.get("/health/db", async (_req, res) => {
 
 // src/modules/internal/internal.routes.ts
 import { timingSafeEqual } from "node:crypto";
-import { Router as Router14 } from "express";
-var internalRouter = Router14();
+import { Router as Router15 } from "express";
+var internalRouter = Router15();
 internalRouter.get("/finalize-expired", async (req, res) => {
   const given = Buffer.from((req.headers.authorization ?? "").replace(/^Bearer\s+/i, ""));
   const want = Buffer.from(env.CRON_SECRET);
