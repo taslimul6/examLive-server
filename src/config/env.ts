@@ -20,6 +20,10 @@ const schema = z.object({
   AI_MODEL: z.string().default('claude-sonnet-5-5'),
   AI_DAILY_CALL_LIMIT: z.coerce.number().int().min(0).default(5),
 
+  // Google লগইন (ঐচ্ছিক — দুটোই থাকলে চালু হয়)
+  GOOGLE_CLIENT_ID: z.string().optional().default(''),
+  GOOGLE_CLIENT_SECRET: z.string().optional().default(''),
+
   // কিছু নেটওয়ার্কে Node-এর SRV লুকআপ ব্যর্থ হয় (querySrv ECONNREFUSED)।
   // তখন কমা-দিয়ে পাবলিক DNS দিন, যেমন: 8.8.8.8,1.1.1.1
   DNS_SERVERS: z.string().optional().default(''),

@@ -31,6 +31,9 @@ var schema = z.object({
   ANTHROPIC_API_KEY: z.string().optional().default(""),
   AI_MODEL: z.string().default("claude-sonnet-5-5"),
   AI_DAILY_CALL_LIMIT: z.coerce.number().int().min(0).default(5),
+  // Google লগইন (ঐচ্ছিক — দুটোই থাকলে চালু হয়)
+  GOOGLE_CLIENT_ID: z.string().optional().default(""),
+  GOOGLE_CLIENT_SECRET: z.string().optional().default(""),
   // কিছু নেটওয়ার্কে Node-এর SRV লুকআপ ব্যর্থ হয় (querySrv ECONNREFUSED)।
   // তখন কমা-দিয়ে পাবলিক DNS দিন, যেমন: 8.8.8.8,1.1.1.1
   DNS_SERVERS: z.string().optional().default("")
@@ -115,6 +118,12 @@ var auth = betterAuth({
       if (!isProd) logger.info({ to: user.email, url }, "\u09AA\u09BE\u09B8\u0993\u09AF\u09BC\u09BE\u09B0\u09CD\u09A1 \u09B0\u09BF\u09B8\u09C7\u099F \u09B2\u09BF\u0982\u0995 (dev)");
     }
   },
+  ...env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET ? {
+    socialProviders: {
+      google: { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET }
+    },
+    account: { accountLinking: { enabled: true, trustedProviders: ["google"] } }
+  } : {},
   user: {
     additionalFields: {
       role: { type: "string", required: false, defaultValue: "student", input: false },

@@ -40,6 +40,15 @@ export const auth = betterAuth({
     },
   },
 
+  ...(env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET
+    ? {
+        socialProviders: {
+          google: { clientId: env.GOOGLE_CLIENT_ID, clientSecret: env.GOOGLE_CLIENT_SECRET },
+        },
+        account: { accountLinking: { enabled: true, trustedProviders: ['google'] } },
+      }
+    : {}),
+
   user: {
     additionalFields: {
       role: { type: 'string', required: false, defaultValue: 'student', input: false },
