@@ -6,3 +6,8 @@ dist
 .vercel
 coverage
 *.log
+
+.vercel
+.env*
+api/index.js
+public
