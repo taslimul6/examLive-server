@@ -107,6 +107,13 @@ export async function recordFacts(attempt: AttemptDoc, exam: ExamDoc): Promise<v
   await attempts().updateOne({ _id: attempt._id }, { $set: { analyticsFactsAt: now } });
 }
 
+/** ডেটাবেস ডকুমেন্ট থেকে `_id` বাদ: structuredClone ObjectId নষ্ট করে, আর replaceOne-এ `_id` বদলানো যায় না */
+function stripDoc<T extends { _id?: unknown }>(doc: T): Omit<T, '_id'> {
+  const { _id: _ignored, ...rest } = doc;
+  void _ignored;
+  return rest;
+}
+
 type CellKey = string;
 const cellKey = (f: Pick<ResponseDoc, 'subjectSlug' | 'chapterId' | 'topic'>): CellKey =>
   `${f.subjectSlug}\u0000${f.chapterId}\u0000${f.topic ?? ''}`;
@@ -164,7 +171,7 @@ export async function applyRollups(attempt: AttemptDoc, exam: ExamDoc): Promise<
         topic: first.topic,
       };
       const existing = await studentStats().findOne(filter);
-      const prev: StatCore = existing ?? emptyStat();
+      const prev: StatCore = existing ? stripDoc(existing) : emptyStat();
       for (const f of list) studentRatingByQuestion.set(f.questionId.toString(), prev.hardRating);
       const next = foldAttempt(prev, list, at);
       writes.push({ replaceOne: { filter, replacement: statDoc(filter, next), upsert: true } });
@@ -177,7 +184,8 @@ export async function applyRollups(attempt: AttemptDoc, exam: ExamDoc): Promise<
       const existing = await questionStats().find({ _id: { $in: ids } }).toArray();
       const byId = new Map(existing.map((q) => [q._id.toString(), q]));
       const qWrites = facts.map((f) => {
-        const prev = byId.get(f.questionId.toString()) ?? emptyQuestionStat(f.difficulty);
+        const ex = byId.get(f.questionId.toString());
+        const prev = ex ? stripDoc(ex) : emptyQuestionStat(f.difficulty);
         const next = foldQuestion(prev, {
           outcome: f.outcome,
           selectedKey: f.selectedKey,
