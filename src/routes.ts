@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { generalLimiter } from './middleware/rate-limit.js';
 import { meRouter } from './modules/users/me.routes.js';
 import { historyRouter } from './modules/users/history.routes.js';
+import { analyticsRouter } from './modules/analytics/analytics.routes.js';
 import { teacherApplicationsRouter } from './modules/teacher-applications/teacher-applications.routes.js';
 import { adminRouter } from './modules/admin/admin.routes.js';
 import { subjectsRouter } from './modules/subjects/subjects.routes.js';
@@ -16,6 +17,7 @@ export const v1Router = Router();
 v1Router.use(generalLimiter);
 
 v1Router.use('/me/batches', studentBatchesRouter);
+v1Router.use('/me/analytics', analyticsRouter);
 v1Router.use('/me', historyRouter);
 v1Router.use('/me', meRouter);
 v1Router.use('/teacher-applications', teacherApplicationsRouter);
