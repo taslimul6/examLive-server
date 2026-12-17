@@ -10,6 +10,7 @@ import { adminQuestionsRouter, questionsRouter } from './modules/questions/quest
 import { batchesRouter, studentBatchesRouter } from './modules/batches/batches.routes.js';
 import { examsRouter } from './modules/exams/exams.routes.js';
 import { attemptsRouter, studentExamsRouter } from './modules/attempts/student.routes.js';
+import { teacherStudentsRouter } from './modules/teacher-students/teacher-students.routes.js';
 import { aiRouter } from './modules/ai/ai.routes.js';
 
 export const v1Router = Router();
@@ -24,6 +25,7 @@ v1Router.use('/teacher-applications', teacherApplicationsRouter);
 v1Router.use('/subjects', subjectsRouter);
 v1Router.use('/questions', questionsRouter);
 v1Router.use('/batches', batchesRouter);
+v1Router.use('/teacher/students', teacherStudentsRouter);
 v1Router.use('/exams', examsRouter);
 v1Router.use('/student/exams', studentExamsRouter);
 v1Router.use('/attempts', attemptsRouter);
