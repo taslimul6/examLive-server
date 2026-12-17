@@ -47,6 +47,8 @@ historyRouter.get('/attempts', ...studentOnly, async (req, res) => {
         status: a.status,
         submittedAt: a.submittedAt ?? null,
         resultAvailable: visible,
+        resultVisibility: e?.resultVisibility ?? null,
+        availableAt: e?.resultVisibility === 'after_window' ? (e.endAt ?? null) : null,
         result: visible && a.result ? { score: a.result.score, totalMarks: a.result.totalMarks, percentage: a.result.percentage, correct: a.result.correct, wrong: a.result.wrong, skipped: a.result.skipped } : null,
       };
     })
