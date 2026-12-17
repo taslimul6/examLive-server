@@ -87,6 +87,39 @@ questionsRouter.get('/', async (req, res) => {
   );
 });
 
+// প্রশ্ন ব্যাংকের পরিসংখ্যান (মোট, বিষয়ভিত্তিক, পরীক্ষাভিত্তিক)
+questionsRouter.get('/stats', async (req, res) => {
+  const scope = req.query.scope === 'public' ? 'public' : 'mine';
+  const match: Filter<QuestionDoc> =
+    scope === 'mine'
+      ? { archivedAt: null, createdBy: req.user!.id }
+      : { archivedAt: null, visibility: 'public', reviewStatus: 'approved' };
+  const [r] = await questions()
+    .aggregate<{
+      total: { n: number }[];
+      bySubject: { _id: string; n: number }[];
+      byExam: { _id: string; n: number }[];
+      pending: { n: number }[];
+    }>([
+      { $match: match },
+      {
+        $facet: {
+          total: [{ $count: 'n' }],
+          bySubject: [{ $group: { _id: '$subjectSlug', n: { $sum: 1 } } }, { $sort: { n: -1 } }],
+          byExam: [{ $match: { 'origin.exam': { $exists: true } } }, { $group: { _id: '$origin.exam', n: { $sum: 1 } } }, { $sort: { n: -1 } }],
+          pending: [{ $match: { reviewStatus: 'pending_review' } }, { $count: 'n' }],
+        },
+      },
+    ])
+    .toArray();
+  ok(res, {
+    total: r?.total[0]?.n ?? 0,
+    pending: r?.pending[0]?.n ?? 0,
+    bySubject: (r?.bySubject ?? []).map((x) => ({ subjectSlug: x._id, count: x.n })),
+    byExam: (r?.byExam ?? []).map((x) => ({ exam: x._id, count: x.n })),
+  });
+});
+
 async function buildDoc(
   input: z.infer<typeof createQuestionSchema>,
   userId: string,
