@@ -9,10 +9,10 @@ import {
   questions,
   responses,
   studentStats,
-  subjects,
   type StudentStatDoc,
 } from '../../db/collections.js';
-import { FORMULA_VERSION, derive, mergeStats, type StatCore } from '../../lib/analytics.js';
+import { FORMULA_VERSION, mergeStats } from '../../lib/analytics.js';
+import { group, names, r2, view } from './analytics.views.js';
 import { isResultVisible } from '../attempts/attempts.service.js';
 import { ensureStudentAnalytics } from './analytics.service.js';
 
@@ -27,61 +27,6 @@ analyticsRouter.use(async (req, _res, next) => {
     next(e);
   }
 });
-
-const r2 = (n: number) => Math.round(n * 100) / 100;
-
-/** স্টাট (একক সেল বা মার্জড) → API-র মান */
-function view(s: StatCore) {
-  const d = derive(s);
-  const overall = s.wAnswered ? (s.wCorrect / s.wAnswered) * 100 : null;
-  const recent = s.ewma == null ? null : s.ewma * 100;
-  const delta = overall != null && recent != null ? recent - overall : 0;
-  return {
-    questions: s.n,
-    correct: s.correct,
-    wrong: s.wrong,
-    skipped: s.skipped,
-    accuracy: d.accuracy,
-    mastery: d.mastery,
-    level: d.level,
-    confidence: d.confidence,
-    priority: d.priority,
-    trend: delta > 3 ? 'up' : delta < -3 ? 'down' : 'flat',
-    byDifficulty: Object.fromEntries(
-      (['easy', 'medium', 'hard'] as const).map((k) => {
-        const b = s.byDifficulty[k];
-        const a = b.correct + b.wrong;
-        return [k, { ...b, accuracy: a ? r2((b.correct / a) * 100) : null }];
-      }),
-    ),
-    hardAccuracy: d.hardAccuracy,
-    hardRating: s.hardN ? s.hardRating : null,
-    skipRate: d.skipRate,
-    avgTimeMs: d.avgTimeMs,
-    changedAnswerCount: s.changedAnswerCount,
-    marks: s.marks,
-    lastAt: s.lastAt,
-  };
-}
-
-async function names() {
-  const subs = await subjects().find({}).toArray();
-  return {
-    subject: new Map(subs.map((s) => [s.slug, s.nameBn])),
-    chapter: new Map(subs.flatMap((s) => s.chapters.map((c): [string, string] => [`${s.slug}/${c.id}`, c.nameBn]))),
-  };
-}
-
-function group<T>(list: T[], key: (x: T) => string): Map<string, T[]> {
-  const m = new Map<string, T[]>();
-  for (const x of list) {
-    const k = key(x);
-    const a = m.get(k);
-    if (a) a.push(x);
-    else m.set(k, [x]);
-  }
-  return m;
-}
 
 const myCells = (studentId: string) => studentStats().find({ studentId }).toArray();
 
