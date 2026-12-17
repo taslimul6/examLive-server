@@ -7,6 +7,8 @@ import {
   exams,
   aiGenerations,
   questions,
+  responses,
+  studentStats,
   subjects,
   teacherApplications,
   users,
@@ -52,6 +54,17 @@ export async function syncIndexes(): Promise<void> {
   await attempts().createIndex({ studentId: 1, submittedAt: -1 });
   await attempts().createIndex({ status: 1, endsAt: 1 });
   await attempts().createIndex({ examId: 1, 'result.score': -1 });
+
+  // অ্যানালিটিক্স (docs/12-STUDENT-ANALYTICS.md)
+  await responses().createIndex({ attemptId: 1, questionId: 1 }, { unique: true });
+  await responses().createIndex({ studentId: 1, submittedAt: -1 });
+  await responses().createIndex({ studentId: 1, subjectSlug: 1, chapterId: 1, topic: 1 });
+  await responses().createIndex({ questionId: 1 });
+  await responses().createIndex({ examId: 1, studentId: 1 });
+  await studentStats().createIndex({ studentId: 1, subjectSlug: 1, chapterId: 1, topic: 1 }, { unique: true });
+  await studentStats().createIndex({ studentId: 1, level: 1, priority: -1 });
+  await studentStats().createIndex({ subjectSlug: 1, chapterId: 1, topic: 1, mastery: 1 });
+  await attempts().createIndex({ studentId: 1, status: 1, analyticsAppliedAt: 1 });
 
   await examUnlocks().createIndex({ examId: 1, studentId: 1 }, { unique: true });
   await aiGenerations().createIndex({ teacherId: 1, createdAt: -1 });
