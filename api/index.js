@@ -728,6 +728,11 @@ async function recordFacts(attempt, exam) {
   }
   await attempts().updateOne({ _id: attempt._id }, { $set: { analyticsFactsAt: now } });
 }
+function stripDoc(doc) {
+  const { _id: _ignored, ...rest } = doc;
+  void _ignored;
+  return rest;
+}
 var cellKey = (f) => `${f.subjectSlug}\0${f.chapterId}\0${f.topic ?? ""}`;
 function statDoc(base2, core) {
   const d = derive(core);
@@ -773,7 +778,7 @@ async function applyRollups(attempt, exam) {
         topic: first.topic
       };
       const existing = await studentStats().findOne(filter);
-      const prev = existing ?? emptyStat();
+      const prev = existing ? stripDoc(existing) : emptyStat();
       for (const f of list) studentRatingByQuestion.set(f.questionId.toString(), prev.hardRating);
       const next = foldAttempt(prev, list, at);
       writes.push({ replaceOne: { filter, replacement: statDoc(filter, next), upsert: true } });
@@ -784,7 +789,8 @@ async function applyRollups(attempt, exam) {
       const existing = await questionStats().find({ _id: { $in: ids } }).toArray();
       const byId = new Map(existing.map((q2) => [q2._id.toString(), q2]));
       const qWrites = facts.map((f) => {
-        const prev = byId.get(f.questionId.toString()) ?? emptyQuestionStat(f.difficulty);
+        const ex = byId.get(f.questionId.toString());
+        const prev = ex ? stripDoc(ex) : emptyQuestionStat(f.difficulty);
         const next = foldQuestion(prev, {
           outcome: f.outcome,
           selectedKey: f.selectedKey,
