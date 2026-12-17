@@ -187,7 +187,7 @@ var auth = betterAuth({
 });
 
 // src/routes.ts
-import { Router as Router11 } from "express";
+import { Router as Router12 } from "express";
 
 // src/middleware/rate-limit.ts
 import { rateLimit } from "express-rate-limit";
@@ -327,6 +327,9 @@ var batches = () => db.collection("batches");
 var batchMembers = () => db.collection("batchMembers");
 var exams = () => db.collection("exams");
 var attempts = () => db.collection("attempts");
+var responses = () => db.collection("responses");
+var studentStats = () => db.collection("studentStats");
+var questionStats = () => db.collection("questionStats");
 var examUnlocks = () => db.collection("examUnlocks");
 var aiGenerations = () => db.collection("aiGenerations");
 async function logAudit(entry) {
@@ -413,6 +416,444 @@ function computeEndsAt(now, durationMin, windowEnd) {
   return new Date(Math.min(now.getTime() + durationMin * 6e4, windowEnd.getTime()));
 }
 
+// src/modules/analytics/analytics.service.ts
+import { MongoBulkWriteError, ObjectId } from "mongodb";
+
+// src/lib/analytics.ts
+var FORMULA_VERSION = 1;
+var CONFIG = {
+  /** কঠিনতা-ওজন: কঠিন সঠিক উত্তর বেশি বাড়ায় */
+  diffWeight: { easy: 0.8, medium: 1, hard: 1.3 },
+  priorAlpha: 2,
+  priorBeta: 2,
+  ewmaLambda: 0.6,
+  /** ৫০% ওভারঅল + ৫০% সাম্প্রতিক */
+  ewmaShare: 0.5,
+  retakeWeight: 0.5,
+  skipActual: 0.3,
+  eloStart: 1500,
+  eloScale: 400,
+  kStudentNew: 40,
+  kStudent: 24,
+  kStudentNewUntil: 20,
+  kQuestion: 8,
+  confidenceFullAt: 15,
+  insufficientBelow: 0.3,
+  weakBelow: 50,
+  strongFrom: 75,
+  trendPenalty: 0.2,
+  recentKeep: 10,
+  seedRating: { easy: 1300, medium: 1500, hard: 1700 },
+  empiricalMinN: 30
+};
+var round22 = (n) => Math.round(n * 100) / 100;
+function buildFacts(items, answers, rules, ctx) {
+  const weight = ctx.attemptNo > 1 ? CONFIG.retakeWeight : 1;
+  return items.map((it, i) => {
+    const a = answers[it.questionId.toString()];
+    const key = a?.key ?? null;
+    const outcome = !key ? "skipped" : key === it.correctKey ? "correct" : "wrong";
+    const marksAwarded = outcome === "correct" ? rules.marksPerQuestion : outcome === "wrong" ? -rules.negativeMarking : 0;
+    return {
+      questionId: it.questionId.toString(),
+      subjectSlug: it.subjectSlug ?? ctx.subjectSlug,
+      chapterId: it.chapterId,
+      topic: it.topic?.trim() || null,
+      difficulty: it.difficulty,
+      tags: it.tags ?? [],
+      selectedKey: key,
+      correctKey: it.correctKey,
+      outcome,
+      marksAwarded: round22(marksAwarded),
+      timeMs: typeof a?.timeMs === "number" ? a.timeMs : null,
+      visits: typeof a?.visits === "number" ? a.visits : null,
+      changes: typeof a?.changes === "number" ? a.changes : null,
+      marked: !!a?.marked,
+      position: it.order ?? i + 1,
+      weight
+    };
+  });
+}
+function eloExpected(studentRating, questionRating) {
+  return 1 / (1 + Math.pow(10, (questionRating - studentRating) / CONFIG.eloScale));
+}
+function actualScore(outcome) {
+  return outcome === "correct" ? 1 : outcome === "wrong" ? 0 : CONFIG.skipActual;
+}
+function studentK(hardN) {
+  return hardN < CONFIG.kStudentNewUntil ? CONFIG.kStudentNew : CONFIG.kStudent;
+}
+var emptyBucket = () => ({ n: 0, correct: 0, wrong: 0, skipped: 0 });
+function emptyStat() {
+  return {
+    n: 0,
+    correct: 0,
+    wrong: 0,
+    skipped: 0,
+    marks: 0,
+    wCorrect: 0,
+    wAnswered: 0,
+    byDifficulty: { easy: emptyBucket(), medium: emptyBucket(), hard: emptyBucket() },
+    timeMsSum: 0,
+    timeN: 0,
+    changedAnswerCount: 0,
+    ewma: null,
+    hardRating: CONFIG.eloStart,
+    hardN: 0,
+    recent: [],
+    firstAt: null,
+    lastAt: null
+  };
+}
+function foldAttempt(prev, facts, at) {
+  const s = structuredClone(prev);
+  let aCorrect = 0;
+  let aAnswered = 0;
+  for (const f of facts) {
+    const dw = CONFIG.diffWeight[f.difficulty] * f.weight;
+    s.n++;
+    s.marks = round22(s.marks + f.marksAwarded * f.weight);
+    const b = s.byDifficulty[f.difficulty];
+    b.n++;
+    if (f.outcome === "correct") {
+      s.correct++;
+      b.correct++;
+      s.wCorrect += dw;
+      s.wAnswered += dw;
+      aCorrect += dw;
+      aAnswered += dw;
+    } else if (f.outcome === "wrong") {
+      s.wrong++;
+      b.wrong++;
+      s.wAnswered += dw;
+      aAnswered += dw;
+    } else {
+      s.skipped++;
+      b.skipped++;
+    }
+    if (f.timeMs != null) {
+      s.timeMsSum += f.timeMs;
+      s.timeN++;
+    }
+    if (f.changes != null) s.changedAnswerCount += f.changes;
+    if (f.difficulty === "hard") {
+      const expected = eloExpected(s.hardRating, f.qRatingAtTime ?? CONFIG.seedRating.hard);
+      s.hardRating += studentK(s.hardN) * f.weight * (actualScore(f.outcome) - expected);
+      s.hardN++;
+    }
+  }
+  if (aAnswered > 0) {
+    const acc = aCorrect / aAnswered;
+    s.ewma = s.ewma == null ? acc : CONFIG.ewmaLambda * acc + (1 - CONFIG.ewmaLambda) * s.ewma;
+  }
+  const answeredCount = facts.filter((f) => f.outcome !== "skipped").length;
+  if (answeredCount > 0) {
+    s.recent.push({ at, correct: facts.filter((f) => f.outcome === "correct").length, n: answeredCount });
+    if (s.recent.length > CONFIG.recentKeep) s.recent = s.recent.slice(-CONFIG.recentKeep);
+  }
+  s.firstAt = s.firstAt ?? at;
+  s.lastAt = !s.lastAt || at > s.lastAt ? at : s.lastAt;
+  s.hardRating = round22(s.hardRating);
+  return s;
+}
+function mergeStats(list) {
+  const m = emptyStat();
+  let ewmaW = 0;
+  let ewmaSum = 0;
+  let hardW = 0;
+  let hardSum = 0;
+  for (const s of list) {
+    m.n += s.n;
+    m.correct += s.correct;
+    m.wrong += s.wrong;
+    m.skipped += s.skipped;
+    m.marks = round22(m.marks + s.marks);
+    m.wCorrect += s.wCorrect;
+    m.wAnswered += s.wAnswered;
+    for (const d of ["easy", "medium", "hard"]) {
+      m.byDifficulty[d].n += s.byDifficulty[d].n;
+      m.byDifficulty[d].correct += s.byDifficulty[d].correct;
+      m.byDifficulty[d].wrong += s.byDifficulty[d].wrong;
+      m.byDifficulty[d].skipped += s.byDifficulty[d].skipped;
+    }
+    m.timeMsSum += s.timeMsSum;
+    m.timeN += s.timeN;
+    m.changedAnswerCount += s.changedAnswerCount;
+    if (s.ewma != null) {
+      ewmaW += s.wAnswered;
+      ewmaSum += s.ewma * s.wAnswered;
+    }
+    if (s.hardN > 0) {
+      hardW += s.hardN;
+      hardSum += s.hardRating * s.hardN;
+    }
+    m.hardN += s.hardN;
+    if (s.firstAt && (!m.firstAt || s.firstAt < m.firstAt)) m.firstAt = s.firstAt;
+    if (s.lastAt && (!m.lastAt || s.lastAt > m.lastAt)) m.lastAt = s.lastAt;
+  }
+  m.ewma = ewmaW > 0 ? ewmaSum / ewmaW : null;
+  m.hardRating = hardW > 0 ? round22(hardSum / hardW) : CONFIG.eloStart;
+  return m;
+}
+function derive(s, importance = 1) {
+  const { priorAlpha: a, priorBeta: b } = CONFIG;
+  const overall = (s.wCorrect + a) / (s.wAnswered + a + b) * 100;
+  const ewmaPct = s.ewma == null ? overall : s.ewma * 100;
+  const mastery = round22(overall * (1 - CONFIG.ewmaShare) + ewmaPct * CONFIG.ewmaShare);
+  const answered = s.correct + s.wrong;
+  const confidence = round22(Math.min(1, answered / CONFIG.confidenceFullAt));
+  const level = confidence < CONFIG.insufficientBelow ? "insufficient" : mastery < CONFIG.weakBelow ? "weak" : mastery < CONFIG.strongFrom ? "developing" : "strong";
+  const falling = s.ewma != null && s.ewma * 100 < overall - 3;
+  const priority = round22((100 - mastery) * confidence * importance * (1 + (falling ? CONFIG.trendPenalty : 0)));
+  const hard = s.byDifficulty.hard;
+  const hardAnswered = hard.correct + hard.wrong;
+  return {
+    mastery,
+    masteryEwma: round22(ewmaPct),
+    confidence,
+    level,
+    priority,
+    accuracy: answered ? round22(s.correct / answered * 100) : 0,
+    hardAccuracy: hardAnswered ? round22(hard.correct / hardAnswered * 100) : null,
+    skipRate: s.n ? round22(s.skipped / s.n * 100) : 0,
+    avgTimeMs: s.timeN ? Math.round(s.timeMsSum / s.timeN) : null
+  };
+}
+function emptyQuestionStat(difficulty) {
+  return {
+    n: 0,
+    correct: 0,
+    wrong: 0,
+    skipped: 0,
+    optionCounts: { A: 0, B: 0, C: 0, D: 0 },
+    timeMsSum: 0,
+    timeN: 0,
+    rating: CONFIG.seedRating[difficulty]
+  };
+}
+function foldQuestion(prev, f) {
+  const s = structuredClone(prev);
+  s.n++;
+  if (f.outcome === "correct") s.correct++;
+  else if (f.outcome === "wrong") s.wrong++;
+  else s.skipped++;
+  if (f.selectedKey) s.optionCounts[f.selectedKey]++;
+  if (f.timeMs != null) {
+    s.timeMsSum += f.timeMs;
+    s.timeN++;
+  }
+  if (f.outcome !== "skipped") {
+    const expected = eloExpected(f.studentRating, s.rating);
+    s.rating = round22(s.rating - CONFIG.kQuestion * ((f.outcome === "correct" ? 1 : 0) - expected));
+  }
+  return s;
+}
+function pValue(s) {
+  const a = s.correct + s.wrong;
+  return a ? round22(s.correct / a * 100) / 100 : null;
+}
+function empiricalDifficulty(s) {
+  const a = s.correct + s.wrong;
+  if (a < CONFIG.empiricalMinN) return null;
+  const p = s.correct / a;
+  return p >= 0.7 ? "easy" : p >= 0.4 ? "medium" : "hard";
+}
+
+// src/modules/analytics/analytics.service.ts
+var FINAL = ["submitted", "auto_submitted"];
+async function withTopics(items, subjectSlug) {
+  const missing = items.filter((i) => i.topic === void 0).map((i) => i.questionId);
+  const src = /* @__PURE__ */ new Map();
+  if (missing.length) {
+    const qs = await questions().find({ _id: { $in: missing } }, { projection: { topic: 1, tags: 1 } }).toArray();
+    for (const q2 of qs) src.set(q2._id.toString(), { topic: q2.topic?.trim() || null, tags: q2.tags ?? [] });
+  }
+  return items.map((i) => {
+    if (i.topic !== void 0) return { ...i, subjectSlug: i.subjectSlug ?? subjectSlug };
+    const m = src.get(i.questionId.toString());
+    return { ...i, subjectSlug: i.subjectSlug ?? subjectSlug, topic: m?.topic ?? null, tags: m?.tags ?? [] };
+  });
+}
+function isAllDuplicates(e) {
+  if (!(e instanceof MongoBulkWriteError)) return false;
+  const we = [].concat(e.writeErrors);
+  return we.length > 0 && we.every((w) => w.code === 11e3);
+}
+async function recordFacts(attempt, exam) {
+  if (attempt.status === "in_progress" || !attempt.result || attempt.analyticsFactsAt) return;
+  const items = await withTopics(exam.items ?? [], exam.subjectSlug);
+  if (!items.length) return;
+  const drafts = buildFacts(
+    items,
+    attempt.answers,
+    { marksPerQuestion: exam.marksPerQuestion, negativeMarking: exam.negativeMarking },
+    { subjectSlug: exam.subjectSlug, attemptNo: attempt.attemptNo }
+  );
+  const qids = items.map((i) => i.questionId);
+  const qs = await questionStats().find({ _id: { $in: qids } }, { projection: { rating: 1 } }).toArray();
+  const ratings = new Map(qs.map((q2) => [q2._id.toString(), q2.rating]));
+  const now = /* @__PURE__ */ new Date();
+  const submittedAt = attempt.submittedAt ?? attempt.endsAt;
+  const docs = drafts.map(
+    (d) => ({
+      attemptId: attempt._id,
+      examId: exam._id,
+      studentId: attempt.studentId,
+      attemptNo: attempt.attemptNo,
+      questionId: new ObjectId(d.questionId),
+      subjectSlug: d.subjectSlug,
+      chapterId: d.chapterId,
+      topic: d.topic,
+      difficulty: d.difficulty,
+      tags: d.tags,
+      selectedKey: d.selectedKey,
+      correctKey: d.correctKey,
+      outcome: d.outcome,
+      marksAwarded: d.marksAwarded,
+      timeMs: d.timeMs,
+      visits: d.visits,
+      changes: d.changes,
+      marked: d.marked,
+      position: d.position,
+      submittedAt,
+      qRatingAtTime: ratings.get(d.questionId) ?? CONFIG.seedRating[d.difficulty],
+      weight: d.weight,
+      createdAt: now
+    })
+  );
+  try {
+    await responses().insertMany(docs, { ordered: false });
+  } catch (e) {
+    if (!isAllDuplicates(e)) throw e;
+  }
+  await attempts().updateOne({ _id: attempt._id }, { $set: { analyticsFactsAt: now } });
+}
+var cellKey = (f) => `${f.subjectSlug}\0${f.chapterId}\0${f.topic ?? ""}`;
+function statDoc(base2, core) {
+  const d = derive(core);
+  return {
+    ...base2,
+    ...core,
+    mastery: d.mastery,
+    masteryEwma: d.masteryEwma,
+    confidence: d.confidence,
+    level: d.level,
+    priority: d.priority,
+    version: FORMULA_VERSION,
+    updatedAt: /* @__PURE__ */ new Date()
+  };
+}
+async function applyRollups(attempt, exam) {
+  if (!attempt.analyticsFactsAt || attempt.analyticsAppliedAt) return false;
+  if (!isResultVisible(exam)) return false;
+  const now = /* @__PURE__ */ new Date();
+  const claimed = await attempts().findOneAndUpdate(
+    { _id: attempt._id, analyticsAppliedAt: null },
+    { $set: { analyticsAppliedAt: now } }
+  );
+  if (!claimed) return false;
+  try {
+    const facts = await responses().find({ attemptId: attempt._id }).toArray();
+    const at = attempt.submittedAt ?? attempt.endsAt;
+    const cells = /* @__PURE__ */ new Map();
+    for (const f of facts) {
+      const k = cellKey(f);
+      const list = cells.get(k);
+      if (list) list.push(f);
+      else cells.set(k, [f]);
+    }
+    const studentRatingByQuestion = /* @__PURE__ */ new Map();
+    const writes = [];
+    for (const list of cells.values()) {
+      const first = list[0];
+      const filter = {
+        studentId: attempt.studentId,
+        subjectSlug: first.subjectSlug,
+        chapterId: first.chapterId,
+        topic: first.topic
+      };
+      const existing = await studentStats().findOne(filter);
+      const prev = existing ?? emptyStat();
+      for (const f of list) studentRatingByQuestion.set(f.questionId.toString(), prev.hardRating);
+      const next = foldAttempt(prev, list, at);
+      writes.push({ replaceOne: { filter, replacement: statDoc(filter, next), upsert: true } });
+    }
+    if (writes.length) await studentStats().bulkWrite(writes);
+    if (attempt.attemptNo === 1) {
+      const ids = facts.map((f) => f.questionId);
+      const existing = await questionStats().find({ _id: { $in: ids } }).toArray();
+      const byId = new Map(existing.map((q2) => [q2._id.toString(), q2]));
+      const qWrites = facts.map((f) => {
+        const prev = byId.get(f.questionId.toString()) ?? emptyQuestionStat(f.difficulty);
+        const next = foldQuestion(prev, {
+          outcome: f.outcome,
+          selectedKey: f.selectedKey,
+          timeMs: f.timeMs,
+          studentRating: studentRatingByQuestion.get(f.questionId.toString()) ?? CONFIG.eloStart
+        });
+        const doc = {
+          ...next,
+          subjectSlug: f.subjectSlug,
+          chapterId: f.chapterId,
+          topic: f.topic,
+          declaredDifficulty: f.difficulty,
+          pValue: pValue(next),
+          empiricalDifficulty: empiricalDifficulty(next),
+          updatedAt: /* @__PURE__ */ new Date()
+        };
+        return { replaceOne: { filter: { _id: f.questionId }, replacement: doc, upsert: true } };
+      });
+      if (qWrites.length) await questionStats().bulkWrite(qWrites);
+    }
+    return true;
+  } catch (e) {
+    await attempts().updateOne({ _id: attempt._id }, { $set: { analyticsAppliedAt: null } });
+    throw e;
+  }
+}
+async function recordAndApply(attempt, exam) {
+  try {
+    await recordFacts(attempt, exam);
+    const fresh = await attempts().findOne({ _id: attempt._id }) ?? attempt;
+    await applyRollups(fresh, exam);
+  } catch (e) {
+    logger.error({ err: e, attemptId: attempt._id.toString() }, "analytics: \u09AB\u09CD\u09AF\u09BE\u0995\u09CD\u099F/\u09B0\u09CB\u09B2\u0986\u09AA \u09AC\u09CD\u09AF\u09B0\u09CD\u09A5");
+  }
+}
+async function ensureStudentAnalytics(studentId, max = 40) {
+  const list = await attempts().find({ studentId, status: { $in: [...FINAL] }, analyticsAppliedAt: null }).sort({ submittedAt: 1 }).limit(max).toArray();
+  const cache = /* @__PURE__ */ new Map();
+  let done = 0;
+  for (const a of list) {
+    const key = a.examId.toString();
+    if (!cache.has(key)) cache.set(key, await exams().findOne({ _id: a.examId }));
+    const exam = cache.get(key);
+    if (!exam) continue;
+    try {
+      await recordFacts(a, exam);
+      const fresh = await attempts().findOne({ _id: a._id }) ?? a;
+      if (await applyRollups(fresh, exam)) done++;
+    } catch (e) {
+      logger.error({ err: e, attemptId: a._id.toString() }, "analytics: \u0985\u09AA\u09C7\u0995\u09CD\u09B7\u09AE\u09BE\u09A3 \u09AA\u09CD\u09B0\u09B8\u09C7\u09B8 \u09AC\u09CD\u09AF\u09B0\u09CD\u09A5");
+    }
+  }
+  return done;
+}
+async function applyPendingForExam(exam, limit = 500) {
+  const list = await attempts().find({ examId: exam._id, status: { $in: [...FINAL] }, analyticsAppliedAt: null }).sort({ submittedAt: 1 }).limit(limit).toArray();
+  let done = 0;
+  for (const a of list) {
+    try {
+      await recordFacts(a, exam);
+      const fresh = await attempts().findOne({ _id: a._id }) ?? a;
+      if (await applyRollups(fresh, exam)) done++;
+    } catch (e) {
+      logger.error({ err: e, attemptId: a._id.toString() }, "analytics: \u09AA\u09B0\u09C0\u0995\u09CD\u09B7\u09BE\u09AD\u09BF\u09A4\u09CD\u09A4\u09BF\u0995 \u09AA\u09CD\u09B0\u09B8\u09C7\u09B8 \u09AC\u09CD\u09AF\u09B0\u09CD\u09A5");
+    }
+  }
+  return done;
+}
+
 // src/modules/attempts/attempts.service.ts
 var GRACE_MS = 5e3;
 var KEYS = ["A", "B", "C", "D"];
@@ -444,7 +885,10 @@ async function finalizeAttempt(attempt, exam, mode, now = /* @__PURE__ */ new Da
     { $set: { status, submittedAt, result, updatedAt: now } },
     { returnDocument: "after" }
   );
-  if (updated) return updated;
+  if (updated) {
+    await recordAndApply(updated, exam);
+    return updated;
+  }
   return await attempts().findOne({ _id: attempt._id }) ?? attempt;
 }
 async function finalizeIfExpired(attempt, exam, now = /* @__PURE__ */ new Date()) {
@@ -546,7 +990,14 @@ async function saveAnswers(attemptId, studentId, sessionId, inputs, now = /* @__
   const $set = { updatedAt: now };
   for (const a of inputs) {
     if (!valid.has(a.questionId)) continue;
-    $set[`answers.${a.questionId}`] = { key: a.key, at: now, ...a.marked ? { marked: true } : {} };
+    $set[`answers.${a.questionId}`] = {
+      key: a.key,
+      at: now,
+      ...a.marked ? { marked: true } : {},
+      ...a.timeMs != null ? { timeMs: a.timeMs } : {},
+      ...a.visits != null ? { visits: a.visits } : {},
+      ...a.changes != null ? { changes: a.changes } : {}
+    };
   }
   const saved = Object.keys($set).length - 1;
   if (saved > 0) {
@@ -609,6 +1060,8 @@ historyRouter.get("/attempts", ...studentOnly, async (req, res) => {
       status: a.status,
       submittedAt: a.submittedAt ?? null,
       resultAvailable: visible,
+      resultVisibility: e?.resultVisibility ?? null,
+      availableAt: e?.resultVisibility === "after_window" ? e.endAt ?? null : null,
       result: visible && a.result ? { score: a.result.score, totalMarks: a.result.totalMarks, percentage: a.result.percentage, correct: a.result.correct, wrong: a.result.wrong, skipped: a.result.skipped } : null
     };
   }).filter((r) => !p.subjectSlug || r.exam.subjectSlug === p.subjectSlug);
@@ -662,15 +1115,226 @@ historyRouter.get("/stats", ...studentOnly, async (req, res) => {
   });
 });
 
-// src/modules/teacher-applications/teacher-applications.routes.ts
+// src/modules/analytics/analytics.routes.ts
 import { Router as Router3 } from "express";
-import { MongoServerError as MongoServerError2 } from "mongodb";
 import { z as z6 } from "zod";
-var teacherApplicationsRouter = Router3();
-var applySchema = z6.object({
-  subjects: z6.array(z6.string().trim().regex(/^[a-z0-9-]{2,40}$/, "\u09AC\u09BF\u09B7\u09AF\u09BC\u09C7\u09B0 \u09B8\u09CD\u09B2\u09BE\u0997 \u09B8\u09A0\u09BF\u0995 \u09A8\u09AF\u09BC")).min(1, "\u0995\u09AE\u09AA\u0995\u09CD\u09B7\u09C7 \u098F\u0995\u099F\u09BF \u09AC\u09BF\u09B7\u09AF\u09BC \u09AC\u09C7\u099B\u09C7 \u09A8\u09BF\u09A8").max(10),
-  institution: z6.string().trim().min(2).max(120),
-  experience: z6.string().trim().min(10, "\u0985\u09AD\u09BF\u099C\u09CD\u099E\u09A4\u09BE \u09B8\u09AE\u09CD\u09AA\u09B0\u09CD\u0995\u09C7 \u098F\u0995\u099F\u09C1 \u09AC\u09BF\u09B8\u09CD\u09A4\u09BE\u09B0\u09BF\u09A4 \u09B2\u09BF\u0996\u09C1\u09A8").max(1e3)
+var analyticsRouter = Router3();
+analyticsRouter.use(requireAuth, requireRole("student"));
+analyticsRouter.use(async (req, _res, next) => {
+  try {
+    await ensureStudentAnalytics(req.user.id);
+    next();
+  } catch (e) {
+    next(e);
+  }
+});
+var r2 = (n) => Math.round(n * 100) / 100;
+function view(s) {
+  const d = derive(s);
+  const overall = s.wAnswered ? s.wCorrect / s.wAnswered * 100 : null;
+  const recent = s.ewma == null ? null : s.ewma * 100;
+  const delta = overall != null && recent != null ? recent - overall : 0;
+  return {
+    questions: s.n,
+    correct: s.correct,
+    wrong: s.wrong,
+    skipped: s.skipped,
+    accuracy: d.accuracy,
+    mastery: d.mastery,
+    level: d.level,
+    confidence: d.confidence,
+    priority: d.priority,
+    trend: delta > 3 ? "up" : delta < -3 ? "down" : "flat",
+    byDifficulty: Object.fromEntries(
+      ["easy", "medium", "hard"].map((k) => {
+        const b = s.byDifficulty[k];
+        const a = b.correct + b.wrong;
+        return [k, { ...b, accuracy: a ? r2(b.correct / a * 100) : null }];
+      })
+    ),
+    hardAccuracy: d.hardAccuracy,
+    hardRating: s.hardN ? s.hardRating : null,
+    skipRate: d.skipRate,
+    avgTimeMs: d.avgTimeMs,
+    changedAnswerCount: s.changedAnswerCount,
+    marks: s.marks,
+    lastAt: s.lastAt
+  };
+}
+async function names() {
+  const subs = await subjects().find({}).toArray();
+  return {
+    subject: new Map(subs.map((s) => [s.slug, s.nameBn])),
+    chapter: new Map(subs.flatMap((s) => s.chapters.map((c) => [`${s.slug}/${c.id}`, c.nameBn])))
+  };
+}
+function group(list, key) {
+  const m = /* @__PURE__ */ new Map();
+  for (const x of list) {
+    const k = key(x);
+    const a = m.get(k);
+    if (a) a.push(x);
+    else m.set(k, [x]);
+  }
+  return m;
+}
+var myCells = (studentId) => studentStats().find({ studentId }).toArray();
+async function visibleAttempts(studentId) {
+  const list = await attempts().find(
+    { studentId, status: { $in: ["submitted", "auto_submitted"] } },
+    { projection: { answers: 0, questionOrder: 0, flags: 0 } }
+  ).sort({ submittedAt: -1 }).limit(300).toArray();
+  const es = await exams().find({ _id: { $in: list.map((a) => a.examId) } }, { projection: { items: 0 } }).toArray();
+  const byId = new Map(es.map((e) => [e._id.toString(), e]));
+  const now = /* @__PURE__ */ new Date();
+  const rows = [];
+  let pending = 0;
+  for (const a of list) {
+    const e = byId.get(a.examId.toString());
+    if (!e || !a.result) continue;
+    if (!isResultVisible(e, now)) {
+      pending++;
+      continue;
+    }
+    rows.push({ a, e });
+  }
+  return { rows: rows.reverse(), pending };
+}
+analyticsRouter.get("/overview", async (req, res) => {
+  const [cells, { rows, pending }] = await Promise.all([myCells(req.user.id), visibleAttempts(req.user.id)]);
+  const pcts = rows.map((x) => x.a.result.percentage);
+  const sum = pcts.reduce((s, x) => s + x, 0);
+  const last5 = pcts.slice(-5);
+  const prev5 = pcts.slice(-10, -5);
+  const avg = (l) => l.length ? l.reduce((s, x) => s + x, 0) / l.length : null;
+  const merged = mergeStats(cells);
+  res.setHeader("Cache-Control", "no-store");
+  ok(res, {
+    formulaVersion: FORMULA_VERSION,
+    totalExams: rows.length,
+    pendingResults: pending,
+    averagePercentage: rows.length ? r2(sum / rows.length) : 0,
+    bestPercentage: pcts.length ? Math.max(...pcts) : 0,
+    lastPercentage: pcts.length ? pcts[pcts.length - 1] : null,
+    recentChange: avg(last5) != null && avg(prev5) != null ? r2(avg(last5) - avg(prev5)) : null,
+    overall: view(merged),
+    trend: rows.slice(-20).map(({ a, e }) => ({
+      attemptId: a._id.toString(),
+      title: e.title,
+      at: a.submittedAt ?? null,
+      percentage: a.result.percentage,
+      score: a.result.score,
+      totalMarks: a.result.totalMarks
+    }))
+  });
+});
+analyticsRouter.get("/subjects", async (req, res) => {
+  const [cells, nm] = await Promise.all([myCells(req.user.id), names()]);
+  const out = [...group(cells, (c) => c.subjectSlug).entries()].map(([slug, list]) => ({
+    subjectSlug: slug,
+    nameBn: nm.subject.get(slug) ?? slug,
+    chapters: new Set(list.map((c) => c.chapterId)).size,
+    ...view(mergeStats(list))
+  }));
+  ok(res, out.sort((a, b) => b.priority - a.priority));
+});
+analyticsRouter.get("/subjects/:slug/chapters", async (req, res) => {
+  const slug = String(req.params.slug);
+  const [cells, nm] = await Promise.all([studentStats().find({ studentId: req.user.id, subjectSlug: slug }).toArray(), names()]);
+  const out = [...group(cells, (c) => c.chapterId).entries()].map(([chapterId, list]) => ({
+    chapterId,
+    nameBn: nm.chapter.get(`${slug}/${chapterId}`) ?? chapterId,
+    topics: list.filter((c) => c.topic).length,
+    ...view(mergeStats(list))
+  }));
+  ok(res, out.sort((a, b) => a.chapterId.localeCompare(b.chapterId)));
+});
+analyticsRouter.get("/subjects/:slug/chapters/:chapterId/topics", async (req, res) => {
+  const cells = await studentStats().find({ studentId: req.user.id, subjectSlug: String(req.params.slug), chapterId: String(req.params.chapterId) }).toArray();
+  ok(res, cells.map((c) => ({ topic: c.topic ?? "\u0985\u09A8\u09CD\u09AF\u09BE\u09A8\u09CD\u09AF (\u099F\u09AA\u09BF\u0995 \u09A8\u09BF\u09B0\u09CD\u09A7\u09BE\u09B0\u09BF\u09A4 \u09A8\u09AF\u09BC)", mapped: !!c.topic, ...view(c) })).sort((a, b) => b.priority - a.priority));
+});
+var weakQuery = z6.object({ limit: z6.coerce.number().int().min(1).max(50).default(10), subject: z6.string().optional() });
+function reason(v) {
+  const t = v.trend === "down" ? " \xB7 \u09B8\u09BE\u09AE\u09CD\u09AA\u09CD\u09B0\u09A4\u09BF\u0995 \u09AB\u09B2 \u09A8\u09BF\u099A\u09C7\u09B0 \u09A6\u09BF\u0995\u09C7" : v.trend === "up" ? " \xB7 \u09B8\u09BE\u09AE\u09CD\u09AA\u09CD\u09B0\u09A4\u09BF\u0995 \u0989\u09A8\u09CD\u09A8\u09A4\u09BF \u09B9\u099A\u09CD\u099B\u09C7" : "";
+  return `${v.questions}\u099F\u09BF \u09AA\u09CD\u09B0\u09B6\u09CD\u09A8\u09C7 \u09B8\u09A0\u09BF\u0995-\u09B9\u09BE\u09B0 ${v.accuracy}%${t}`;
+}
+analyticsRouter.get("/weak", async (req, res) => {
+  const q2 = parse(weakQuery, req.query);
+  const [all, nm] = await Promise.all([myCells(req.user.id), names()]);
+  const cells = q2.subject ? all.filter((c) => c.subjectSlug === q2.subject) : all;
+  const pick = (v) => v.level === "weak" || v.level === "developing";
+  const chapters = [...group(cells, (c) => `${c.subjectSlug}/${c.chapterId}`).entries()].map(([k, list]) => {
+    const v = view(mergeStats(list));
+    return { subjectSlug: list[0].subjectSlug, subjectName: nm.subject.get(list[0].subjectSlug) ?? "", chapterId: list[0].chapterId, chapterName: nm.chapter.get(k) ?? list[0].chapterId, ...v, reason: reason(v) };
+  }).filter(pick).sort((a, b) => b.priority - a.priority).slice(0, q2.limit);
+  const topics = cells.filter((c) => c.topic).map((c) => {
+    const v = view(c);
+    return { subjectSlug: c.subjectSlug, subjectName: nm.subject.get(c.subjectSlug) ?? "", chapterId: c.chapterId, chapterName: nm.chapter.get(`${c.subjectSlug}/${c.chapterId}`) ?? c.chapterId, topic: c.topic, ...v, reason: reason(v) };
+  }).filter(pick).sort((a, b) => b.priority - a.priority).slice(0, q2.limit);
+  const strong = [...group(cells, (c) => `${c.subjectSlug}/${c.chapterId}`).entries()].map(([k, list]) => ({ chapterName: nm.chapter.get(k) ?? k, subjectName: nm.subject.get(list[0].subjectSlug) ?? "", ...view(mergeStats(list)) })).filter((v) => v.level === "strong").sort((a, b) => b.mastery - a.mastery).slice(0, 5);
+  ok(res, { chapters, topics, strong });
+});
+analyticsRouter.get("/hard-questions", async (req, res) => {
+  const sid = req.user.id;
+  const cells = await myCells(sid);
+  const merged = view(mergeStats(cells));
+  const applied = await attempts().find({ studentId: sid, analyticsAppliedAt: { $ne: null } }, { projection: { _id: 1 } }).sort({ submittedAt: -1 }).limit(300).toArray();
+  const missed = await responses().find({ studentId: sid, attemptId: { $in: applied.map((a) => a._id) }, difficulty: "hard", outcome: "wrong" }).sort({ submittedAt: -1 }).limit(30).toArray();
+  const qs = await questions().find({ _id: { $in: missed.map((m) => m.questionId) } }).toArray();
+  const qById = new Map(qs.map((x) => [x._id.toString(), x]));
+  const nm = await names();
+  ok(res, {
+    byDifficulty: merged.byDifficulty,
+    hardAccuracy: merged.hardAccuracy,
+    hardRating: merged.hardRating,
+    missed: missed.map((m) => {
+      const q2 = qById.get(m.questionId.toString());
+      return {
+        questionId: m.questionId.toString(),
+        text: q2?.text ?? "(\u09AA\u09CD\u09B0\u09B6\u09CD\u09A8 \u0986\u09B0 \u09A8\u09C7\u0987)",
+        options: q2?.options ?? [],
+        yourKey: m.selectedKey,
+        correctKey: m.correctKey,
+        explanation: q2?.explanation ?? null,
+        subjectName: nm.subject.get(m.subjectSlug) ?? m.subjectSlug,
+        chapterName: nm.chapter.get(`${m.subjectSlug}/${m.chapterId}`) ?? m.chapterId,
+        topic: m.topic,
+        at: m.submittedAt
+      };
+    })
+  });
+});
+var timelineQuery = z6.object({ granularity: z6.enum(["week", "month"]).default("week"), buckets: z6.coerce.number().int().min(2).max(52).default(12) });
+function bucketStart(d, g2) {
+  const x = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), g2 === "month" ? 1 : d.getUTCDate()));
+  if (g2 === "week") x.setUTCDate(x.getUTCDate() - (x.getUTCDay() + 6) % 7);
+  return x.toISOString().slice(0, 10);
+}
+analyticsRouter.get("/timeline", async (req, res) => {
+  const q2 = parse(timelineQuery, req.query);
+  const { rows } = await visibleAttempts(req.user.id);
+  const b = /* @__PURE__ */ new Map();
+  for (const { a } of rows) {
+    if (!a.submittedAt) continue;
+    const k = bucketStart(a.submittedAt, q2.granularity);
+    const cur = b.get(k) ?? { sum: 0, n: 0 };
+    cur.sum += a.result.percentage;
+    cur.n++;
+    b.set(k, cur);
+  }
+  const series = [...b.entries()].sort(([x], [y]) => x.localeCompare(y)).slice(-q2.buckets).map(([from, v]) => ({ from, exams: v.n, averagePercentage: r2(v.sum / v.n) }));
+  ok(res, { granularity: q2.granularity, series });
+});
+
+// src/modules/teacher-applications/teacher-applications.routes.ts
+import { Router as Router4 } from "express";
+import { MongoServerError as MongoServerError2 } from "mongodb";
+import { z as z7 } from "zod";
+var teacherApplicationsRouter = Router4();
+var applySchema = z7.object({
+  subjects: z7.array(z7.string().trim().regex(/^[a-z0-9-]{2,40}$/, "\u09AC\u09BF\u09B7\u09AF\u09BC\u09C7\u09B0 \u09B8\u09CD\u09B2\u09BE\u0997 \u09B8\u09A0\u09BF\u0995 \u09A8\u09AF\u09BC")).min(1, "\u0995\u09AE\u09AA\u0995\u09CD\u09B7\u09C7 \u098F\u0995\u099F\u09BF \u09AC\u09BF\u09B7\u09AF\u09BC \u09AC\u09C7\u099B\u09C7 \u09A8\u09BF\u09A8").max(10),
+  institution: z7.string().trim().min(2).max(120),
+  experience: z7.string().trim().min(10, "\u0985\u09AD\u09BF\u099C\u09CD\u099E\u09A4\u09BE \u09B8\u09AE\u09CD\u09AA\u09B0\u09CD\u0995\u09C7 \u098F\u0995\u099F\u09C1 \u09AC\u09BF\u09B8\u09CD\u09A4\u09BE\u09B0\u09BF\u09A4 \u09B2\u09BF\u0996\u09C1\u09A8").max(1e3)
 }).strict();
 teacherApplicationsRouter.use(requireAuth);
 teacherApplicationsRouter.post(
@@ -713,17 +1377,17 @@ teacherApplicationsRouter.get("/mine", async (req, res) => {
 });
 
 // src/modules/admin/admin.routes.ts
-import { Router as Router4 } from "express";
-import { ObjectId as ObjectId2 } from "mongodb";
-import { z as z7 } from "zod";
-var adminRouter = Router4();
+import { Router as Router5 } from "express";
+import { ObjectId as ObjectId3 } from "mongodb";
+import { z as z8 } from "zod";
+var adminRouter = Router5();
 adminRouter.use(requireAuth, requireRole("admin"));
 var objectId = (v) => {
-  if (!ObjectId2.isValid(v)) throw AppError.notFound();
-  return new ObjectId2(v);
+  if (!ObjectId3.isValid(v)) throw AppError.notFound();
+  return new ObjectId3(v);
 };
 var appListQuery = paginationSchema.extend({
-  status: z7.enum(["pending", "approved", "rejected"]).default("pending")
+  status: z8.enum(["pending", "approved", "rejected"]).default("pending")
 });
 adminRouter.get("/teacher-applications", async (req, res) => {
   const q2 = parse(appListQuery, req.query);
@@ -732,7 +1396,7 @@ adminRouter.get("/teacher-applications", async (req, res) => {
     teacherApplications().find(filter).sort({ createdAt: -1 }).skip(skipOf(q2)).limit(q2.limit).toArray(),
     teacherApplications().countDocuments(filter)
   ]);
-  const userIds = items.map((a) => new ObjectId2(a.userId));
+  const userIds = items.map((a) => new ObjectId3(a.userId));
   const userDocs = await users().find({ _id: { $in: userIds } }).toArray();
   const byId = new Map(userDocs.map((u) => [u._id.toString(), u]));
   ok(
@@ -772,7 +1436,7 @@ adminRouter.post("/teacher-applications/:id/approve", async (req, res) => {
   });
   ok(res, { id: _id.toString(), status: "approved" });
 });
-var rejectSchema = z7.object({ reason: z7.string().trim().min(3).max(300) }).strict();
+var rejectSchema = z8.object({ reason: z8.string().trim().min(3).max(300) }).strict();
 adminRouter.post(
   "/teacher-applications/:id/reject",
   validateBody(rejectSchema),
@@ -804,9 +1468,9 @@ adminRouter.post(
   }
 );
 var userListQuery = paginationSchema.extend({
-  role: z7.enum(ROLES).optional(),
-  status: z7.enum(STATUSES).optional(),
-  q: z7.string().trim().max(80).optional()
+  role: z8.enum(ROLES).optional(),
+  status: z8.enum(STATUSES).optional(),
+  q: z8.string().trim().max(80).optional()
 });
 var escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 adminRouter.get("/users", async (req, res) => {
@@ -836,7 +1500,7 @@ adminRouter.get("/users", async (req, res) => {
     { page: q2.page, limit: q2.limit, total }
   );
 });
-var statusSchema = z7.object({ status: z7.enum(STATUSES) }).strict();
+var statusSchema = z8.object({ status: z8.enum(STATUSES) }).strict();
 adminRouter.patch("/users/:id/status", validateBody(statusSchema), async (req, res) => {
   const id = String(req.params.id);
   objectId(id);
@@ -857,9 +1521,9 @@ adminRouter.patch("/users/:id/status", validateBody(statusSchema), async (req, r
 });
 
 // src/modules/subjects/subjects.routes.ts
-import { Router as Router5 } from "express";
-import { z as z8 } from "zod";
-var subjectsRouter = Router5();
+import { Router as Router6 } from "express";
+import { z as z9 } from "zod";
+var subjectsRouter = Router6();
 subjectsRouter.get("/", requireAuth, async (_req, res) => {
   const items = await subjects().find({ isActive: true }).sort({ slug: 1 }).toArray();
   ok(
@@ -873,8 +1537,8 @@ subjectsRouter.get("/", requireAuth, async (_req, res) => {
     }))
   );
 });
-var chapterSchema = z8.object({
-  nameBn: z8.string().trim().min(2).max(120)
+var chapterSchema = z9.object({
+  nameBn: z9.string().trim().min(2).max(120)
 });
 subjectsRouter.post(
   "/:slug/chapters",
@@ -898,9 +1562,9 @@ subjectsRouter.post(
 );
 
 // src/modules/questions/questions.routes.ts
-import { Router as Router6 } from "express";
-import { ObjectId as ObjectId3 } from "mongodb";
-import { z as z10 } from "zod";
+import { Router as Router7 } from "express";
+import { ObjectId as ObjectId4 } from "mongodb";
+import { z as z11 } from "zod";
 
 // src/modules/subjects/subjects.service.ts
 async function getSubject(slug) {
@@ -912,29 +1576,29 @@ async function chapterExists(slug, chapterId) {
 }
 
 // src/modules/questions/questions.schema.ts
-import { z as z9 } from "zod";
+import { z as z10 } from "zod";
 var OPT_KEYS = ["A", "B", "C", "D"];
 var DIFFICULTIES = ["easy", "medium", "hard"];
-var optionSchema = z9.object({
-  key: z9.enum(OPT_KEYS),
-  text: z9.string().trim().min(1, "\u0985\u09AA\u09B6\u09A8 \u0996\u09BE\u09B2\u09BF \u09B0\u09BE\u0996\u09BE \u09AF\u09BE\u09AC\u09C7 \u09A8\u09BE").max(500)
+var optionSchema = z10.object({
+  key: z10.enum(OPT_KEYS),
+  text: z10.string().trim().min(1, "\u0985\u09AA\u09B6\u09A8 \u0996\u09BE\u09B2\u09BF \u09B0\u09BE\u0996\u09BE \u09AF\u09BE\u09AC\u09C7 \u09A8\u09BE").max(500)
 });
 var base = {
-  subjectSlug: z9.string().trim().regex(/^[a-z0-9-]{2,40}$/),
-  chapterId: z9.string().trim().regex(/^ch-\d{2,3}$/),
-  topic: z9.string().trim().max(120).optional(),
-  text: z9.string().trim().min(5, "\u09AA\u09CD\u09B0\u09B6\u09CD\u09A8 \u0995\u09AE\u09AA\u0995\u09CD\u09B7\u09C7 \u09EB \u0985\u0995\u09CD\u09B7\u09B0\u09C7\u09B0 \u09B9\u09A4\u09C7 \u09B9\u09AC\u09C7").max(2e3),
-  imageUrl: z9.url().max(500).optional(),
-  options: z9.array(optionSchema).length(4, "\u09A0\u09BF\u0995 \u09EA\u099F\u09BF \u0985\u09AA\u09B6\u09A8 \u09A6\u09BF\u09A8"),
-  correctKey: z9.enum(OPT_KEYS),
-  explanation: z9.string().trim().max(2e3).optional(),
-  difficulty: z9.enum(DIFFICULTIES).default("medium"),
-  tags: z9.array(z9.string().trim().min(1).max(40)).max(10).default([]),
-  visibility: z9.enum(["private", "public"]).default("private"),
-  origin: z9.object({
-    exam: z9.string().trim().min(1).max(60),
-    year: z9.string().trim().max(20).optional(),
-    note: z9.string().trim().max(120).optional()
+  subjectSlug: z10.string().trim().regex(/^[a-z0-9-]{2,40}$/),
+  chapterId: z10.string().trim().regex(/^ch-\d{2,3}$/),
+  topic: z10.string().trim().max(120).optional(),
+  text: z10.string().trim().min(5, "\u09AA\u09CD\u09B0\u09B6\u09CD\u09A8 \u0995\u09AE\u09AA\u0995\u09CD\u09B7\u09C7 \u09EB \u0985\u0995\u09CD\u09B7\u09B0\u09C7\u09B0 \u09B9\u09A4\u09C7 \u09B9\u09AC\u09C7").max(2e3),
+  imageUrl: z10.url().max(500).optional(),
+  options: z10.array(optionSchema).length(4, "\u09A0\u09BF\u0995 \u09EA\u099F\u09BF \u0985\u09AA\u09B6\u09A8 \u09A6\u09BF\u09A8"),
+  correctKey: z10.enum(OPT_KEYS),
+  explanation: z10.string().trim().max(2e3).optional(),
+  difficulty: z10.enum(DIFFICULTIES).default("medium"),
+  tags: z10.array(z10.string().trim().min(1).max(40)).max(10).default([]),
+  visibility: z10.enum(["private", "public"]).default("private"),
+  origin: z10.object({
+    exam: z10.string().trim().min(1).max(60),
+    year: z10.string().trim().max(20).optional(),
+    note: z10.string().trim().max(120).optional()
   }).optional()
 };
 function refine(v, ctx) {
@@ -946,8 +1610,8 @@ function refine(v, ctx) {
     ctx.addIssue({ code: "custom", path: ["correctKey"], message: "\u09B8\u09A0\u09BF\u0995 \u0989\u09A4\u09CD\u09A4\u09B0 \u0985\u09AA\u09B6\u09A8\u09C7\u09B0 \u09AE\u09A7\u09CD\u09AF\u09C7 \u09A5\u09BE\u0995\u09A4\u09C7 \u09B9\u09AC\u09C7" });
   }
 }
-var createQuestionSchema = z9.object(base).strict().superRefine(refine);
-var updateQuestionSchema = z9.object(base).partial().strict().superRefine((v, ctx) => {
+var createQuestionSchema = z10.object(base).strict().superRefine(refine);
+var updateQuestionSchema = z10.object(base).partial().strict().superRefine((v, ctx) => {
   if (v.options) {
     const keys = new Set(v.options.map((o) => o.key));
     if (keys.size !== 4) {
@@ -958,17 +1622,17 @@ var updateQuestionSchema = z9.object(base).partial().strict().superRefine((v, ct
     }
   }
 });
-var importRowsSchema = z9.object({
-  rows: z9.array(z9.unknown()).min(1).max(500),
-  dryRun: z9.boolean().default(false)
+var importRowsSchema = z10.object({
+  rows: z10.array(z10.unknown()).min(1).max(500),
+  dryRun: z10.boolean().default(false)
 });
 
 // src/modules/questions/questions.routes.ts
-var questionsRouter = Router6();
+var questionsRouter = Router7();
 questionsRouter.use(requireAuth, requireRole("teacher", "admin"));
 var oid = (v) => {
-  if (!ObjectId3.isValid(v)) throw AppError.notFound("\u09AA\u09CD\u09B0\u09B6\u09CD\u09A8 \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
-  return new ObjectId3(v);
+  if (!ObjectId4.isValid(v)) throw AppError.notFound("\u09AA\u09CD\u09B0\u09B6\u09CD\u09A8 \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
+  return new ObjectId4(v);
 };
 function toQuestionDto(q2, opts = { includeAnswer: true }) {
   return {
@@ -993,14 +1657,14 @@ function toQuestionDto(q2, opts = { includeAnswer: true }) {
   };
 }
 var listQuery = paginationSchema.extend({
-  scope: z10.enum(["mine", "public"]).default("mine"),
-  subjectSlug: z10.string().optional(),
-  chapterId: z10.string().optional(),
-  difficulty: z10.enum(DIFFICULTIES).optional(),
-  reviewStatus: z10.enum(["approved", "pending_review"]).optional(),
-  exam: z10.string().trim().max(60).optional(),
-  year: z10.string().trim().max(20).optional(),
-  q: z10.string().trim().max(80).optional()
+  scope: z11.enum(["mine", "public"]).default("mine"),
+  subjectSlug: z11.string().optional(),
+  chapterId: z11.string().optional(),
+  difficulty: z11.enum(DIFFICULTIES).optional(),
+  reviewStatus: z11.enum(["approved", "pending_review"]).optional(),
+  exam: z11.string().trim().max(60).optional(),
+  year: z11.string().trim().max(20).optional(),
+  q: z11.string().trim().max(80).optional()
 });
 var escapeRegex2 = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 questionsRouter.get("/", async (req, res) => {
@@ -1093,10 +1757,10 @@ questionsRouter.post("/import", validateBody(importRowsSchema), async (req, res)
   if (!dryRun && valid.length) await questions().insertMany(valid);
   ok(res, { total: rows.length, valid: valid.length, invalid: rows.length - valid.length, inserted: dryRun ? 0 : valid.length, report });
 });
-var reviewSchema = z10.object({ approve: z10.array(z10.string()).max(100).default([]), reject: z10.array(z10.string()).max(100).default([]) }).strict();
+var reviewSchema = z11.object({ approve: z11.array(z11.string()).max(100).default([]), reject: z11.array(z11.string()).max(100).default([]) }).strict();
 questionsRouter.post("/review", validateBody(reviewSchema), async (req, res) => {
-  const approve = req.body.approve.filter(ObjectId3.isValid).map((x) => new ObjectId3(x));
-  const reject = req.body.reject.filter(ObjectId3.isValid).map((x) => new ObjectId3(x));
+  const approve = req.body.approve.filter(ObjectId4.isValid).map((x) => new ObjectId4(x));
+  const reject = req.body.reject.filter(ObjectId4.isValid).map((x) => new ObjectId4(x));
   const now = /* @__PURE__ */ new Date();
   const a = approve.length ? await questions().updateMany(
     { _id: { $in: approve }, createdBy: req.user.id, reviewStatus: "pending_review" },
@@ -1143,7 +1807,7 @@ questionsRouter.delete("/:id", async (req, res) => {
 });
 questionsRouter.patch(
   "/:id/visibility",
-  validateBody(z10.object({ visibility: z10.enum(["private", "public"]) }).strict()),
+  validateBody(z11.object({ visibility: z11.enum(["private", "public"]) }).strict()),
   async (req, res) => {
     const r = await questions().updateOne(
       { _id: oid(String(req.params.id)), createdBy: req.user.id, archivedAt: null },
@@ -1153,11 +1817,11 @@ questionsRouter.patch(
     ok(res, { visibility: req.body.visibility });
   }
 );
-var adminQuestionsRouter = Router6();
+var adminQuestionsRouter = Router7();
 adminQuestionsRouter.use(requireAuth, requireRole("admin"));
 adminQuestionsRouter.patch(
   "/:id/verify",
-  validateBody(z10.object({ verified: z10.boolean() }).strict()),
+  validateBody(z11.object({ verified: z11.boolean() }).strict()),
   async (req, res) => {
     const r = await questions().updateOne(
       { _id: oid(String(req.params.id)), visibility: "public", archivedAt: null },
@@ -1170,14 +1834,14 @@ adminQuestionsRouter.patch(
 
 // src/modules/batches/batches.routes.ts
 import { randomInt } from "node:crypto";
-import { Router as Router7 } from "express";
-import { MongoServerError as MongoServerError3, ObjectId as ObjectId4 } from "mongodb";
-import { z as z11 } from "zod";
+import { Router as Router8 } from "express";
+import { MongoServerError as MongoServerError3, ObjectId as ObjectId5 } from "mongodb";
+import { z as z12 } from "zod";
 var ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 var genCode = () => Array.from({ length: 6 }, () => ALPHABET[randomInt(ALPHABET.length)]).join("");
 var oid2 = (v) => {
-  if (!ObjectId4.isValid(v)) throw AppError.notFound("\u09AC\u09CD\u09AF\u09BE\u099A \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
-  return new ObjectId4(v);
+  if (!ObjectId5.isValid(v)) throw AppError.notFound("\u09AC\u09CD\u09AF\u09BE\u099A \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
+  return new ObjectId5(v);
 };
 var dto = (b, memberCount) => ({
   id: b._id.toString(),
@@ -1200,11 +1864,11 @@ async function insertWithUniqueCode(base2) {
   }
   throw new AppError(500, "INTERNAL", "\u0995\u09CB\u09A1 \u09A4\u09C8\u09B0\u09BF \u0995\u09B0\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF, \u0986\u09AC\u09BE\u09B0 \u099A\u09C7\u09B7\u09CD\u099F\u09BE \u0995\u09B0\u09C1\u09A8");
 }
-var batchesRouter = Router7();
+var batchesRouter = Router8();
 batchesRouter.use(requireAuth, requireRole("teacher"));
 batchesRouter.post(
   "/",
-  validateBody(z11.object({ name: z11.string().trim().min(2).max(80), description: z11.string().trim().max(300).optional() }).strict()),
+  validateBody(z12.object({ name: z12.string().trim().min(2).max(80), description: z12.string().trim().max(300).optional() }).strict()),
   async (req, res) => {
     const now = /* @__PURE__ */ new Date();
     const b = await insertWithUniqueCode({
@@ -1231,10 +1895,10 @@ batchesRouter.get("/", async (req, res) => {
 batchesRouter.patch(
   "/:id",
   validateBody(
-    z11.object({
-      name: z11.string().trim().min(2).max(80),
-      description: z11.string().trim().max(300),
-      joinEnabled: z11.boolean()
+    z12.object({
+      name: z12.string().trim().min(2).max(80),
+      description: z12.string().trim().max(300),
+      joinEnabled: z12.boolean()
     }).partial().strict()
   ),
   async (req, res) => {
@@ -1276,7 +1940,7 @@ batchesRouter.get("/:id/members", async (req, res) => {
   const b = await batches().findOne({ _id, teacherId: req.user.id, archivedAt: null });
   if (!b) throw AppError.notFound("\u09AC\u09CD\u09AF\u09BE\u099A \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
   const ms = await batchMembers().find({ batchId: _id, status: "active" }).sort({ joinedAt: -1 }).toArray();
-  const us = await users().find({ _id: { $in: ms.map((m) => new ObjectId4(m.studentId)) } }).toArray();
+  const us = await users().find({ _id: { $in: ms.map((m) => new ObjectId5(m.studentId)) } }).toArray();
   const byId = new Map(us.map((u) => [u._id.toString(), u]));
   ok(
     res,
@@ -1299,11 +1963,11 @@ batchesRouter.delete("/:id/members/:studentId", async (req, res) => {
   );
   ok(res, { removed: true });
 });
-var studentBatchesRouter = Router7();
+var studentBatchesRouter = Router8();
 studentBatchesRouter.use(requireAuth, requireRole("student"));
 studentBatchesRouter.post(
   "/join",
-  validateBody(z11.object({ joinCode: z11.string().trim().toUpperCase().regex(/^[A-Z0-9]{4,10}$/, "\u0995\u09CB\u09A1 \u09B8\u09A0\u09BF\u0995 \u09A8\u09AF\u09BC") }).strict()),
+  validateBody(z12.object({ joinCode: z12.string().trim().toUpperCase().regex(/^[A-Z0-9]{4,10}$/, "\u0995\u09CB\u09A1 \u09B8\u09A0\u09BF\u0995 \u09A8\u09AF\u09BC") }).strict()),
   async (req, res) => {
     const b = await batches().findOne({ joinCode: req.body.joinCode, archivedAt: null });
     if (!b || !b.joinEnabled) throw AppError.rule("BATCH_NOT_FOUND", "\u098F\u0987 \u0995\u09CB\u09A1\u09C7 \u0995\u09CB\u09A8\u09CB \u09AC\u09CD\u09AF\u09BE\u099A \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
@@ -1330,39 +1994,39 @@ studentBatchesRouter.delete("/:batchId", async (req, res) => {
 
 // src/modules/exams/exams.routes.ts
 import { createHmac } from "node:crypto";
-import { Router as Router8 } from "express";
-import { ObjectId as ObjectId5 } from "mongodb";
-import { z as z12 } from "zod";
-var examsRouter = Router8();
+import { Router as Router9 } from "express";
+import { ObjectId as ObjectId6 } from "mongodb";
+import { z as z13 } from "zod";
+var examsRouter = Router9();
 examsRouter.use(requireAuth, requireRole("teacher"));
 var hashCode = (code) => createHmac("sha256", env.BETTER_AUTH_SECRET).update(`exam-code:${code.trim().toUpperCase()}`).digest("hex");
 var oid3 = (v) => {
-  if (!ObjectId5.isValid(v)) throw AppError.notFound("\u09AA\u09B0\u09C0\u0995\u09CD\u09B7\u09BE \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
-  return new ObjectId5(v);
+  if (!ObjectId6.isValid(v)) throw AppError.notFound("\u09AA\u09B0\u09C0\u0995\u09CD\u09B7\u09BE \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
+  return new ObjectId6(v);
 };
-var accessSchema = z12.discriminatedUnion("type", [
-  z12.object({ type: z12.literal("public") }),
-  z12.object({ type: z12.literal("batch"), batchIds: z12.array(z12.string()).min(1, "\u0995\u09AE\u09AA\u0995\u09CD\u09B7\u09C7 \u098F\u0995\u099F\u09BF \u09AC\u09CD\u09AF\u09BE\u099A \u09AC\u09C7\u099B\u09C7 \u09A8\u09BF\u09A8").max(20) }),
-  z12.object({ type: z12.literal("code"), code: z12.string().trim().min(4, "\u0995\u09CB\u09A1 \u0995\u09AE\u09AA\u0995\u09CD\u09B7\u09C7 \u09EA \u0985\u0995\u09CD\u09B7\u09B0\u09C7\u09B0").max(20) })
+var accessSchema = z13.discriminatedUnion("type", [
+  z13.object({ type: z13.literal("public") }),
+  z13.object({ type: z13.literal("batch"), batchIds: z13.array(z13.string()).min(1, "\u0995\u09AE\u09AA\u0995\u09CD\u09B7\u09C7 \u098F\u0995\u099F\u09BF \u09AC\u09CD\u09AF\u09BE\u099A \u09AC\u09C7\u099B\u09C7 \u09A8\u09BF\u09A8").max(20) }),
+  z13.object({ type: z13.literal("code"), code: z13.string().trim().min(4, "\u0995\u09CB\u09A1 \u0995\u09AE\u09AA\u0995\u09CD\u09B7\u09C7 \u09EA \u0985\u0995\u09CD\u09B7\u09B0\u09C7\u09B0").max(20) })
 ]);
 var examFields = {
-  title: z12.string().trim().min(3).max(120),
-  subjectSlug: z12.string().trim().regex(/^[a-z0-9-]{2,40}$/),
-  instructions: z12.string().trim().max(2e3).optional(),
-  durationMin: z12.number().int().min(1).max(300),
-  startAt: z12.coerce.date().optional(),
-  endAt: z12.coerce.date().optional(),
-  marksPerQuestion: z12.number().positive().max(100).default(1),
-  negativeMarking: z12.number().min(0).max(100).default(0),
-  shuffleQuestions: z12.boolean().default(true),
-  shuffleOptions: z12.boolean().default(true),
-  maxAttempts: z12.number().int().min(1).max(10).default(1),
-  resultVisibility: z12.enum(["instant", "after_window", "manual"]).default("after_window"),
-  showExplanations: z12.boolean().default(true),
+  title: z13.string().trim().min(3).max(120),
+  subjectSlug: z13.string().trim().regex(/^[a-z0-9-]{2,40}$/),
+  instructions: z13.string().trim().max(2e3).optional(),
+  durationMin: z13.number().int().min(1).max(300),
+  startAt: z13.coerce.date().optional(),
+  endAt: z13.coerce.date().optional(),
+  marksPerQuestion: z13.number().positive().max(100).default(1),
+  negativeMarking: z13.number().min(0).max(100).default(0),
+  shuffleQuestions: z13.boolean().default(true),
+  shuffleOptions: z13.boolean().default(true),
+  maxAttempts: z13.number().int().min(1).max(10).default(1),
+  resultVisibility: z13.enum(["instant", "after_window", "manual"]).default("instant"),
+  showExplanations: z13.boolean().default(true),
   access: accessSchema.default({ type: "public" })
 };
-var createSchema = z12.object(examFields).strict();
-var updateSchema = z12.object(examFields).partial().strict();
+var createSchema = z13.object(examFields).strict();
+var updateSchema = z13.object(examFields).partial().strict();
 function dto2(e, extra = {}) {
   return {
     id: e._id.toString(),
@@ -1400,8 +2064,8 @@ async function normalizeAccess(examId, access, teacherId) {
     return { type: "code", codeHash: hashCode(code), codeHint: `\u2022\u2022${code.slice(-2)}` };
   }
   const ids = access.batchIds.map((b) => {
-    if (!ObjectId5.isValid(b)) throw AppError.validation([{ path: "access.batchIds", message: "\u09AC\u09CD\u09AF\u09BE\u099A \u09B8\u09A0\u09BF\u0995 \u09A8\u09AF\u09BC" }]);
-    return new ObjectId5(b);
+    if (!ObjectId6.isValid(b)) throw AppError.validation([{ path: "access.batchIds", message: "\u09AC\u09CD\u09AF\u09BE\u099A \u09B8\u09A0\u09BF\u0995 \u09A8\u09AF\u09BC" }]);
+    return new ObjectId6(b);
   });
   const own = await batches().countDocuments({ _id: { $in: ids }, teacherId, archivedAt: null });
   if (own !== ids.length) throw AppError.validation([{ path: "access.batchIds", message: "\u09B6\u09C1\u09A7\u09C1 \u09A8\u09BF\u099C\u09C7\u09B0 \u09AC\u09CD\u09AF\u09BE\u099A \u09AC\u09C7\u099B\u09C7 \u09A8\u09C7\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AC\u09C7" }]);
@@ -1423,7 +2087,7 @@ function validateWindow(startAt, endAt, durationMin) {
 examsRouter.post("/", validateBody(createSchema), async (req, res) => {
   const b = req.body;
   validateWindow(b.startAt, b.endAt, b.durationMin);
-  const _id = new ObjectId5();
+  const _id = new ObjectId6();
   const now = /* @__PURE__ */ new Date();
   const access = await normalizeAccess(_id, b.access, req.user.id);
   const doc = {
@@ -1453,7 +2117,7 @@ examsRouter.post("/", validateBody(createSchema), async (req, res) => {
   await exams().insertOne(doc);
   created(res, dto2(doc));
 });
-var listQuery2 = paginationSchema.extend({ status: z12.enum(["draft", "published", "closed"]).optional() });
+var listQuery2 = paginationSchema.extend({ status: z13.enum(["draft", "published", "closed"]).optional() });
 examsRouter.get("/", async (req, res) => {
   const q2 = parse(listQuery2, req.query);
   const filter = { createdBy: req.user.id, archivedAt: null };
@@ -1529,13 +2193,13 @@ async function usableQuestions(ids, teacherId, subjectSlug) {
 }
 examsRouter.put(
   "/:id/questions",
-  validateBody(z12.object({ questionIds: z12.array(z12.string()).max(200) }).strict()),
+  validateBody(z13.object({ questionIds: z13.array(z13.string()).max(200) }).strict()),
   async (req, res) => {
     const e = await ownExam(String(req.params.id), req.user.id);
     if (e.status !== "draft") throw AppError.rule("EXAM_LOCKED", "\u09AA\u09CD\u09B0\u0995\u09BE\u09B6\u09C7\u09B0 \u09AA\u09B0 \u09AA\u09CD\u09B0\u09B6\u09CD\u09A8 \u09AC\u09A6\u09B2\u09BE\u09A8\u09CB \u09AF\u09BE\u09AF\u09BC \u09A8\u09BE");
     const ids = [...new Set(req.body.questionIds)].map((x) => {
-      if (!ObjectId5.isValid(x)) throw AppError.validation([{ path: "questionIds", message: "\u09AA\u09CD\u09B0\u09B6\u09CD\u09A8 \u0986\u0987\u09A1\u09BF \u09B8\u09A0\u09BF\u0995 \u09A8\u09AF\u09BC" }]);
-      return new ObjectId5(x);
+      if (!ObjectId6.isValid(x)) throw AppError.validation([{ path: "questionIds", message: "\u09AA\u09CD\u09B0\u09B6\u09CD\u09A8 \u0986\u0987\u09A1\u09BF \u09B8\u09A0\u09BF\u0995 \u09A8\u09AF\u09BC" }]);
+      return new ObjectId6(x);
     });
     const found = await usableQuestions(ids, req.user.id, e.subjectSlug);
     if (found.length !== ids.length) {
@@ -1545,12 +2209,12 @@ examsRouter.put(
     ok(res, { count: ids.length });
   }
 );
-var autoSchema = z12.object({
-  subjectSlug: z12.string().trim().regex(/^[a-z0-9-]{2,40}$/),
-  chapters: z12.array(z12.object({ chapterId: z12.string(), count: z12.number().int().min(1).max(100) })).min(1).max(30),
-  difficultyMix: z12.object({ easy: z12.number().min(0), medium: z12.number().min(0), hard: z12.number().min(0) }).optional(),
-  sources: z12.array(z12.enum(["mine", "public_verified"])).min(1).default(["mine", "public_verified"]),
-  excludeIds: z12.array(z12.string()).max(500).default([])
+var autoSchema = z13.object({
+  subjectSlug: z13.string().trim().regex(/^[a-z0-9-]{2,40}$/),
+  chapters: z13.array(z13.object({ chapterId: z13.string(), count: z13.number().int().min(1).max(100) })).min(1).max(30),
+  difficultyMix: z13.object({ easy: z13.number().min(0), medium: z13.number().min(0), hard: z13.number().min(0) }).optional(),
+  sources: z13.array(z13.enum(["mine", "public_verified"])).min(1).default(["mine", "public_verified"]),
+  excludeIds: z13.array(z13.string()).max(500).default([])
 }).strict();
 function splitByMix(count, mix) {
   const total = mix.easy + mix.medium + mix.hard;
@@ -1568,7 +2232,7 @@ function splitByMix(count, mix) {
 }
 examsRouter.post("/auto-select", validateBody(autoSchema), async (req, res) => {
   const b = req.body;
-  const exclude = b.excludeIds.filter(ObjectId5.isValid).map((x) => new ObjectId5(x));
+  const exclude = b.excludeIds.filter(ObjectId6.isValid).map((x) => new ObjectId6(x));
   const sourceOr = [];
   if (b.sources.includes("mine")) sourceOr.push({ createdBy: req.user.id });
   if (b.sources.includes("public_verified")) sourceOr.push({ visibility: "public", verified: true });
@@ -1633,7 +2297,10 @@ examsRouter.post("/:id/publish", async (req, res) => {
       correctKey: q2.correctKey,
       explanation: q2.explanation,
       chapterId: q2.chapterId,
-      difficulty: q2.difficulty
+      difficulty: q2.difficulty,
+      subjectSlug: q2.subjectSlug,
+      topic: q2.topic?.trim() || null,
+      tags: q2.tags ?? []
     };
   });
   const r = await exams().updateOne(
@@ -1665,6 +2332,8 @@ examsRouter.post("/:id/close", async (req, res) => {
 examsRouter.post("/:id/release-results", async (req, res) => {
   const e = await ownExam(String(req.params.id), req.user.id);
   await exams().updateOne({ _id: e._id }, { $set: { resultsReleased: true, updatedAt: /* @__PURE__ */ new Date() } });
+  const fresh = await exams().findOne({ _id: e._id });
+  if (fresh) await applyPendingForExam(fresh).catch(() => 0);
   await logAudit({ actorId: req.user.id, action: "results.released", targetType: "exam", targetId: e._id.toString() });
   ok(res, { released: true });
 });
@@ -1674,7 +2343,7 @@ async function bestAttempts(e) {
   const best = /* @__PURE__ */ new Map();
   for (const a of all) if (!best.has(a.studentId)) best.set(a.studentId, a);
   const rows = [...best.values()].sort((a, b) => (b.result?.score ?? 0) - (a.result?.score ?? 0));
-  const us = await users().find({ _id: { $in: rows.map((r) => new ObjectId5(r.studentId)) } }).toArray();
+  const us = await users().find({ _id: { $in: rows.map((r) => new ObjectId6(r.studentId)) } }).toArray();
   const byId = new Map(us.map((u) => [u._id.toString(), u]));
   let lastScore = Number.NaN;
   let lastRank = 0;
@@ -1784,14 +2453,14 @@ examsRouter.get("/:id/attempts/:attemptId", async (req, res) => {
 });
 
 // src/modules/attempts/student.routes.ts
-import { Router as Router9 } from "express";
-import { ObjectId as ObjectId6 } from "mongodb";
-import { z as z13 } from "zod";
+import { Router as Router10 } from "express";
+import { ObjectId as ObjectId7 } from "mongodb";
+import { z as z14 } from "zod";
 var oid4 = (v, msg = "\u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF") => {
-  if (!ObjectId6.isValid(v)) throw AppError.notFound(msg);
-  return new ObjectId6(v);
+  if (!ObjectId7.isValid(v)) throw AppError.notFound(msg);
+  return new ObjectId7(v);
 };
-var studentExamsRouter = Router9();
+var studentExamsRouter = Router10();
 studentExamsRouter.use(requireAuth, requireRole("student"));
 function examCard(e, mine, now) {
   const my = mine.filter((a) => a.examId.equals(e._id));
@@ -1833,7 +2502,7 @@ async function accessibleFilter(studentId) {
     ]
   };
 }
-var listQuery3 = paginationSchema.extend({ tab: z13.enum(["upcoming", "live", "past"]).default("live") });
+var listQuery3 = paginationSchema.extend({ tab: z14.enum(["upcoming", "live", "past"]).default("live") });
 studentExamsRouter.get("/", async (req, res) => {
   const q2 = parse(listQuery3, req.query);
   const now = /* @__PURE__ */ new Date();
@@ -1851,7 +2520,7 @@ studentExamsRouter.get("/", async (req, res) => {
 studentExamsRouter.post(
   "/unlock",
   unlockLimiter,
-  validateBody(z13.object({ code: z13.string().trim().min(4).max(20) }).strict()),
+  validateBody(z14.object({ code: z14.string().trim().min(4).max(20) }).strict()),
   async (req, res) => {
     const found = await exams().find({ "access.type": "code", "access.codeHash": hashCode(req.body.code), status: { $in: ["published", "closed"] }, archivedAt: null }, { projection: { items: 0 } }).toArray();
     if (!found.length) throw AppError.rule("EXAM_CODE_INVALID", "\u098F\u0987 \u0995\u09CB\u09A1\u09C7 \u0995\u09CB\u09A8\u09CB \u09AA\u09B0\u09C0\u0995\u09CD\u09B7\u09BE \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
@@ -1920,7 +2589,7 @@ studentExamsRouter.post("/:id/start", async (req, res) => {
   const { attempt, resumed } = await startAttempt(e, req.user.id, now);
   ok(res, attemptPayload(e, attempt, now, resumed));
 });
-var attemptsRouter = Router9();
+var attemptsRouter = Router10();
 attemptsRouter.use(requireAuth, requireRole("student"));
 async function loadOwn(id, studentId) {
   const a = await attempts().findOne({ _id: oid4(id, "Attempt \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF"), studentId });
@@ -1929,13 +2598,17 @@ async function loadOwn(id, studentId) {
   if (!exam) throw AppError.notFound("\u09AA\u09B0\u09C0\u0995\u09CD\u09B7\u09BE \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF");
   return { a, exam };
 }
-var answersSchema = z13.object({
-  sessionId: z13.string().min(1),
-  answers: z13.array(
-    z13.object({
-      questionId: z13.string().regex(/^[a-f0-9]{24}$/),
-      key: z13.enum(["A", "B", "C", "D"]).nullable(),
-      marked: z13.boolean().optional()
+var answersSchema = z14.object({
+  sessionId: z14.string().min(1),
+  answers: z14.array(
+    z14.object({
+      questionId: z14.string().regex(/^[a-f0-9]{24}$/),
+      key: z14.enum(["A", "B", "C", "D"]).nullable(),
+      marked: z14.boolean().optional(),
+      // ঐচ্ছিক আচরণ-তথ্য (ক্লায়েন্ট ক্রমযোগ মান পাঠায়)
+      timeMs: z14.number().int().min(0).max(36e6).optional(),
+      visits: z14.number().int().min(0).max(1e3).optional(),
+      changes: z14.number().int().min(0).max(1e3).optional()
     })
   ).min(1).max(50)
 }).strict();
@@ -1944,9 +2617,9 @@ attemptsRouter.patch("/:id/answers", answersLimiter, validateBody(answersSchema)
   const r = await saveAnswers(oid4(String(req.params.id), "Attempt \u09AA\u09BE\u0993\u09AF\u09BC\u09BE \u09AF\u09BE\u09AF\u09BC\u09A8\u09BF"), req.user.id, req.body.sessionId, req.body.answers, now);
   ok(res, { saved: r.saved, serverNow: now, endsAt: r.endsAt });
 });
-var flagSchema = z13.object({
-  type: z13.enum(["tab_hidden", "tab_visible", "copy_attempt"]),
-  meta: z13.record(z13.string(), z13.unknown()).optional()
+var flagSchema = z14.object({
+  type: z14.enum(["tab_hidden", "tab_visible", "copy_attempt"]),
+  meta: z14.record(z14.string(), z14.unknown()).optional()
 }).strict();
 attemptsRouter.post("/:id/flags", validateBody(flagSchema), async (req, res) => {
   const r = await attempts().updateOne(
@@ -1970,7 +2643,7 @@ function resultPayload(exam, a, rank) {
     result: visible && a.result ? { ...a.result, rank } : null
   };
 }
-var submitSchema = z13.object({ sessionId: z13.string().optional(), answers: answersSchema.shape.answers.optional() }).strict();
+var submitSchema = z14.object({ sessionId: z14.string().optional(), answers: answersSchema.shape.answers.optional() }).strict();
 attemptsRouter.post("/:id/submit", validateBody(submitSchema), async (req, res) => {
   const { a, exam } = await loadOwn(String(req.params.id), req.user.id);
   const now = /* @__PURE__ */ new Date();
@@ -1991,38 +2664,112 @@ attemptsRouter.post("/:id/submit", validateBody(submitSchema), async (req, res) 
   const rank = cur.result && isResultVisible(exam) ? await rankOf(exam._id, cur.result.score) : null;
   ok(res, resultPayload(exam, cur, rank));
 });
+function availability(exam) {
+  return {
+    resultVisibility: exam.resultVisibility,
+    availableAt: exam.resultVisibility === "after_window" ? exam.endAt ?? null : null
+  };
+}
+var r22 = (n) => Math.round(n * 100) / 100;
 attemptsRouter.get("/:id/result", async (req, res) => {
   const { a, exam } = await loadOwn(String(req.params.id), req.user.id);
   const cur = await finalizeIfExpired(a, exam);
   if (cur.status === "in_progress") throw AppError.rule("ATTEMPT_IN_PROGRESS", "\u09AA\u09B0\u09C0\u0995\u09CD\u09B7\u09BE \u098F\u0996\u09A8\u09CB \u099A\u09B2\u099B\u09C7");
+  const base2 = { exam: { id: exam._id.toString(), title: exam.title, subjectSlug: exam.subjectSlug }, ...availability(exam) };
   if (!isResultVisible(exam)) {
-    throw new AppError(403, "RESULT_NOT_AVAILABLE", "\u09AB\u09B2\u09BE\u09AB\u09B2 \u098F\u0996\u09A8\u09CB \u09AA\u09CD\u09B0\u0995\u09BE\u09B6\u09BF\u09A4 \u09B9\u09AF\u09BC\u09A8\u09BF");
+    return ok(res, { ...base2, pending: true, status: cur.status, submittedAt: cur.submittedAt ?? null });
   }
   const rank = cur.result ? await rankOf(exam._id, cur.result.score) : null;
   const subject = await subjects().findOne({ slug: exam.subjectSlug });
-  const names = new Map((subject?.chapters ?? []).map((c) => [c.id, c.nameBn]));
-  const byId = new Map((exam.items ?? []).map((i) => [i.questionId.toString(), i]));
+  const names2 = new Map((subject?.chapters ?? []).map((c) => [c.id, c.nameBn]));
+  const items = exam.items ?? [];
+  const byId = new Map(items.map((i) => [i.questionId.toString(), i]));
+  const myPct = cur.result?.percentage ?? 0;
+  const best = await attempts().aggregate([
+    { $match: { examId: exam._id, status: { $in: ["submitted", "auto_submitted"] } } },
+    { $group: { _id: "$studentId", best: { $max: "$result.percentage" } } }
+  ]).toArray();
+  const n = best.length;
+  const bests = best.map((b) => b.best);
+  const stats = {
+    participants: n,
+    average: n ? r22(bests.reduce((s, x) => s + x, 0) / n) : 0,
+    highest: n ? Math.max(...bests) : 0,
+    percentile: n > 1 ? Math.round(bests.filter((b) => b < myPct).length / (n - 1) * 100) : null
+  };
+  const others = await attempts().find({ examId: exam._id, status: { $in: ["submitted", "auto_submitted"] } }, { projection: { answers: 1 } }).limit(2e3).toArray();
+  const classRate = /* @__PURE__ */ new Map();
+  for (const it of items) {
+    let c = 0;
+    let w = 0;
+    for (const o of others) {
+      const k = o.answers[it.questionId.toString()]?.key;
+      if (!k) continue;
+      if (k === it.correctKey) c++;
+      else w++;
+    }
+    classRate.set(it.questionId.toString(), c + w >= 5 ? Math.round(c / (c + w) * 100) : null);
+  }
+  const mk = () => ({ correct: 0, wrong: 0, skipped: 0 });
+  const diff = { easy: mk(), medium: mk(), hard: mk() };
+  const topics = /* @__PURE__ */ new Map();
+  let timeSum = 0;
+  let timeN = 0;
+  for (const it of items) {
+    const ans = cur.answers[it.questionId.toString()];
+    const o = !ans?.key ? "skipped" : ans.key === it.correctKey ? "correct" : "wrong";
+    diff[it.difficulty][o]++;
+    if (it.topic) {
+      const t = topics.get(it.topic) ?? mk();
+      t[o]++;
+      topics.set(it.topic, t);
+    }
+    if (typeof ans?.timeMs === "number") {
+      timeSum += ans.timeMs;
+      timeN++;
+    }
+  }
+  const durationSec = cur.submittedAt ? Math.max(0, Math.round((cur.submittedAt.getTime() - cur.startedAt.getTime()) / 1e3)) : null;
   ok(res, {
-    exam: { id: exam._id.toString(), title: exam.title, subjectSlug: exam.subjectSlug },
+    ...base2,
+    pending: false,
     submittedAt: cur.submittedAt ?? null,
+    startedAt: cur.startedAt,
+    durationSec,
+    allowedSec: exam.durationMin * 60,
+    avgTimePerQuestionMs: timeN ? Math.round(timeSum / timeN) : null,
+    attemptNo: cur.attemptNo,
     status: cur.status,
+    marksPerQuestion: exam.marksPerQuestion,
+    negativeMarking: exam.negativeMarking,
     result: {
       ...cur.result,
       rank,
-      byChapter: (cur.result?.byChapter ?? []).map((c) => ({ ...c, nameBn: names.get(c.chapterId) ?? c.chapterId }))
+      byChapter: (cur.result?.byChapter ?? []).map((c) => ({ ...c, nameBn: names2.get(c.chapterId) ?? c.chapterId }))
     },
+    stats,
+    byDifficulty: diff,
+    byTopic: [...topics.entries()].map(([topic, v]) => ({ topic, ...v })),
     review: cur.questionOrder.map((o, idx) => {
       const it = byId.get(o.questionId.toString());
       const opts = new Map(it.options.map((x) => [x.key, x.text]));
+      const ans = cur.answers[o.questionId.toString()];
       return {
         questionId: o.questionId.toString(),
         order: idx + 1,
         text: it.text,
         imageUrl: it.imageUrl ?? null,
         options: o.optionOrder.map((k) => ({ key: k, text: opts.get(k) ?? "" })),
-        yourKey: cur.answers[o.questionId.toString()]?.key ?? null,
+        yourKey: ans?.key ?? null,
         correctKey: it.correctKey,
-        explanation: exam.showExplanations ? it.explanation ?? null : null
+        explanation: exam.showExplanations ? it.explanation ?? null : null,
+        difficulty: it.difficulty,
+        chapterId: it.chapterId,
+        chapterName: names2.get(it.chapterId) ?? it.chapterId,
+        topic: it.topic ?? null,
+        timeMs: typeof ans?.timeMs === "number" ? ans.timeMs : null,
+        classCorrectRate: classRate.get(o.questionId.toString()) ?? null,
+        marked: !!ans?.marked
       };
     })
   });
@@ -2030,26 +2777,26 @@ attemptsRouter.get("/:id/result", async (req, res) => {
 
 // src/modules/ai/ai.routes.ts
 import Anthropic from "@anthropic-ai/sdk";
-import { Router as Router10 } from "express";
-import { z as z14 } from "zod";
-var aiRouter = Router10();
+import { Router as Router11 } from "express";
+import { z as z15 } from "zod";
+var aiRouter = Router11();
 aiRouter.use(requireAuth, requireRole("teacher"));
 var KEYS2 = ["A", "B", "C", "D"];
-var paramsSchema = z14.object({
-  subjectSlug: z14.string().trim().regex(/^[a-z0-9-]{2,40}$/),
-  chapterId: z14.string().trim().regex(/^ch-\d{2,3}$/),
-  topic: z14.string().trim().max(120).optional(),
-  difficulty: z14.enum(["easy", "medium", "hard"]).default("medium"),
-  count: z14.number().int().min(1).max(10).default(5),
-  notes: z14.string().trim().max(300).optional()
+var paramsSchema = z15.object({
+  subjectSlug: z15.string().trim().regex(/^[a-z0-9-]{2,40}$/),
+  chapterId: z15.string().trim().regex(/^ch-\d{2,3}$/),
+  topic: z15.string().trim().max(120).optional(),
+  difficulty: z15.enum(["easy", "medium", "hard"]).default("medium"),
+  count: z15.number().int().min(1).max(10).default(5),
+  notes: z15.string().trim().max(300).optional()
 }).strict();
-var outputSchema = z14.object({
-  questions: z14.array(
-    z14.object({
-      text: z14.string().min(10).max(1500),
-      options: z14.array(z14.string().min(1).max(300)).length(4),
-      correctIndex: z14.number().int().min(0).max(3),
-      explanation: z14.string().min(5).max(1200)
+var outputSchema = z15.object({
+  questions: z15.array(
+    z15.object({
+      text: z15.string().min(10).max(1500),
+      options: z15.array(z15.string().min(1).max(300)).length(4),
+      correctIndex: z15.number().int().min(0).max(3),
+      explanation: z15.string().min(5).max(1200)
     })
   ).min(1)
 });
@@ -2141,9 +2888,9 @@ ${p.notes}
     inputTokens = msg.usage.input_tokens;
     outputTokens = msg.usage.output_tokens;
     const block = msg.content.find((b) => b.type === "tool_use");
-    const r2 = outputSchema.safeParse(block && "input" in block ? block.input : null);
-    if (!r2.success) throw new Error("AI-\u09B0 \u0986\u0989\u099F\u09AA\u09C1\u099F \u09AC\u09C8\u09A7 \u09A8\u09AF\u09BC");
-    parsed = r2.data;
+    const r3 = outputSchema.safeParse(block && "input" in block ? block.input : null);
+    if (!r3.success) throw new Error("AI-\u09B0 \u0986\u0989\u099F\u09AA\u09C1\u099F \u09AC\u09C8\u09A7 \u09A8\u09AF\u09BC");
+    parsed = r3.data;
   } catch (e) {
     logger.error({ err: e }, "AI generation failed");
     await aiGenerations().insertOne({
@@ -2206,9 +2953,10 @@ ${p.notes}
 });
 
 // src/routes.ts
-var v1Router = Router11();
+var v1Router = Router12();
 v1Router.use(generalLimiter);
 v1Router.use("/me/batches", studentBatchesRouter);
+v1Router.use("/me/analytics", analyticsRouter);
 v1Router.use("/me", historyRouter);
 v1Router.use("/me", meRouter);
 v1Router.use("/teacher-applications", teacherApplicationsRouter);
@@ -2256,8 +3004,8 @@ var errorHandler = (err, req, res, _next) => {
 };
 
 // src/modules/health/health.routes.ts
-import { Router as Router12 } from "express";
-var healthRouter = Router12();
+import { Router as Router13 } from "express";
+var healthRouter = Router13();
 healthRouter.get("/health", (_req, res) => {
   res.json({ status: "ok", time: (/* @__PURE__ */ new Date()).toISOString() });
 });
@@ -2273,8 +3021,8 @@ healthRouter.get("/health/db", async (_req, res) => {
 
 // src/modules/internal/internal.routes.ts
 import { timingSafeEqual } from "node:crypto";
-import { Router as Router13 } from "express";
-var internalRouter = Router13();
+import { Router as Router14 } from "express";
+var internalRouter = Router14();
 internalRouter.get("/finalize-expired", async (req, res) => {
   const given = Buffer.from((req.headers.authorization ?? "").replace(/^Bearer\s+/i, ""));
   const want = Buffer.from(env.CRON_SECRET);
