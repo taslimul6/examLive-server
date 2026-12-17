@@ -11,6 +11,7 @@ import {
 } from '../../db/collections.js';
 import { AppError } from '../../lib/errors.js';
 import { computeEndsAt, scoreAttempt, shuffle } from '../../lib/scoring.js';
+import { recordAndApply } from '../analytics/analytics.service.js';
 
 export const GRACE_MS = 5_000;
 const KEYS: OptKey[] = ['A', 'B', 'C', 'D'];
@@ -58,7 +59,11 @@ export async function finalizeAttempt(
     { $set: { status, submittedAt, result, updatedAt: now } },
     { returnDocument: 'after' },
   );
-  if (updated) return updated;
+  if (updated) {
+    // অ্যানালিটিক্স ব্যর্থ হলেও জমা আটকায় না (ভেতরে try/catch)
+    await recordAndApply(updated, exam);
+    return updated;
+  }
   // অন্য রিকোয়েস্ট আগেই জমা নিয়েছে → বর্তমান অবস্থা ফেরত
   return (await attempts().findOne({ _id: attempt._id })) ?? attempt;
 }
@@ -173,6 +178,9 @@ export interface AnswerInput {
   questionId: string;
   key: OptKey | null;
   marked?: boolean;
+  timeMs?: number;
+  visits?: number;
+  changes?: number;
 }
 
 export async function saveAnswers(
@@ -198,7 +206,14 @@ export async function saveAnswers(
   const $set: Record<string, unknown> = { updatedAt: now };
   for (const a of inputs) {
     if (!valid.has(a.questionId)) continue; // অন্য প্রশ্নের উত্তর ঢোকানো নয়
-    $set[`answers.${a.questionId}`] = { key: a.key, at: now, ...(a.marked ? { marked: true } : {}) };
+    $set[`answers.${a.questionId}`] = {
+      key: a.key,
+      at: now,
+      ...(a.marked ? { marked: true } : {}),
+      ...(a.timeMs != null ? { timeMs: a.timeMs } : {}),
+      ...(a.visits != null ? { visits: a.visits } : {}),
+      ...(a.changes != null ? { changes: a.changes } : {}),
+    };
   }
   const saved = Object.keys($set).length - 1;
   if (saved > 0) {

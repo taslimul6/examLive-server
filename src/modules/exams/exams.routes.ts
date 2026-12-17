@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto';
+import { applyPendingForExam } from '../analytics/analytics.service.js';
 import { Router } from 'express';
 import { ObjectId, type Filter } from 'mongodb';
 import { z } from 'zod';
@@ -56,7 +57,7 @@ const examFields = {
   shuffleQuestions: z.boolean().default(true),
   shuffleOptions: z.boolean().default(true),
   maxAttempts: z.number().int().min(1).max(10).default(1),
-  resultVisibility: z.enum(['instant', 'after_window', 'manual']).default('after_window'),
+  resultVisibility: z.enum(['instant', 'after_window', 'manual']).default('instant'),
   showExplanations: z.boolean().default(true),
   access: accessSchema.default({ type: 'public' }),
 };
@@ -389,6 +390,9 @@ examsRouter.post('/:id/publish', async (req, res) => {
       explanation: q.explanation,
       chapterId: q.chapterId,
       difficulty: q.difficulty,
+      subjectSlug: q.subjectSlug,
+      topic: q.topic?.trim() || null,
+      tags: q.tags ?? [],
     };
   });
 
@@ -424,6 +428,9 @@ examsRouter.post('/:id/close', async (req, res) => {
 examsRouter.post('/:id/release-results', async (req, res) => {
   const e = await ownExam(String(req.params.id), req.user!.id);
   await exams().updateOne({ _id: e._id }, { $set: { resultsReleased: true, updatedAt: new Date() } });
+  // প্রকাশের সঙ্গে সঙ্গে সবার অ্যানালিটিক্স রোলআপ
+  const fresh = await exams().findOne({ _id: e._id });
+  if (fresh) await applyPendingForExam(fresh).catch(() => 0);
   await logAudit({ actorId: req.user!.id, action: 'results.released', targetType: 'exam', targetId: e._id.toString() });
   ok(res, { released: true });
 });
